@@ -238,7 +238,7 @@ impl Session {
             .drive_meta_response(std::slice::from_ref(&source.file.path), true)
             .await?;
         let link = metadata_download_link(&data, &source.file)?;
-        self.download_descriptor(link.into())
+        self.baidu_download_descriptor(link.into()).await
     }
 
     pub async fn drive_mkdir(&self, identity: &Identity, path: &str) -> Result<DriveFile, String> {

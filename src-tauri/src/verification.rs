@@ -18,7 +18,14 @@ pub(crate) fn download_diagnostic(stage: &str, data: Value) {
 }
 
 pub fn database_path(normal: PathBuf) -> Result<PathBuf, String> {
-    if std::env::args().any(|arg| arg == "--verify-download-optimizations") {
+    if std::env::args().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--verify-download-optimizations"
+                | "--verify-baidu-download-probe"
+                | "--verify-baidu-throughput"
+        )
+    }) {
         std::fs::create_dir_all(downloads::directory()).map_err(|e| e.to_string())?;
         Ok(downloads::directory().join("tasks.sqlite3"))
     } else {
@@ -52,6 +59,8 @@ pub fn start(app: tauri::AppHandle, mode: String) {
         }.await
         } else if mode == "--verify-baidu-download-probe" {
             download_probe(&app).await
+        } else if mode == "--verify-baidu-throughput" {
+            downloads::baidu_throughput(&app).await
         } else if mode == "--verify-baidu-checks" {
             extra_checks(&app).await
         } else if mode == "--verify-baidu-permanent-share" {
@@ -74,6 +83,8 @@ pub fn start(app: tauri::AppHandle, mode: String) {
                 "cloud-diagnostics.json"
             } else if mode == "--verify-baidu-download-probe" {
                 "baidu-download-probe.json"
+            } else if mode == "--verify-baidu-throughput" {
+                "baidu-throughput.json"
             } else if mode == "--verify-baidu-permanent-share" {
                 "baidu-permanent-share.json"
             } else if mode == "--verify-baidu-checks" {
@@ -220,26 +231,29 @@ fn record_step(step: &str) {
 // Read-only cloud verification; the optional engine check uses an isolated local
 // directory and does not insert, edit, or delete user task records.
 async fn download_probe(app: &tauri::AppHandle) -> Result<Value, String> {
-    let name = std::env::var("CLOUD_VERIFY_DOWNLOAD_NAME")
-        .map_err(|_| "Set CLOUD_VERIFY_DOWNLOAD_NAME to the explicitly requested file")?;
     let session = session::connect(app, Provider::Baidu).await?;
-    let listing = session.drive_list("/", 1, &name).await?;
-    let files: Vec<_> = listing
-        .files
-        .into_iter()
-        .filter(|f| !f.is_dir && f.name == name)
-        .collect();
-    if files.len() != 1 {
-        return Err(format!("Expected one matching file; found {}", files.len()));
-    }
-    let file = files.into_iter().next().unwrap();
-    if file.size < 1024 {
+    let source = if std::env::var_os("CLOUD_VERIFY_BAIDU_SOURCE").is_some() {
+        downloads::baidu_source()?
+    } else {
+        let name = std::env::var("CLOUD_VERIFY_DOWNLOAD_NAME")
+            .map_err(|_| "Set CLOUD_VERIFY_DOWNLOAD_NAME to the explicitly requested file")?;
+        let listing = session.drive_list("/", 1, &name).await?;
+        let mut files = listing
+            .files
+            .into_iter()
+            .filter(|f| !f.is_dir && f.name == name);
+        let file = files.next().ok_or("No matching file")?;
+        if files.next().is_some() {
+            return Err("Expected a unique matching file".into());
+        }
+        OwnSource {
+            account_id: listing.account_id,
+            file,
+        }
+    };
+    if source.file.size < 1024 {
         return Err("Probe requires at least 1024 bytes".into());
     }
-    let source = OwnSource {
-        account_id: listing.account_id,
-        file,
-    };
     let descriptor = session.drive_download(&source).await?;
     let mut offsets = vec![0];
     if source.file.size > (1_u64 << 32) + 1024 {
@@ -292,7 +306,8 @@ async fn download_range_probe(
             .await
             .map_err(|_| "Download probe connection failed")?;
         let status = response.status();
-        hops.push(json!({"host":current.host_str(),"status":status.as_u16()}));
+        hops.push(json!({"host":current.host_str(),"status":status.as_u16(),
+            "http":format!("{:?}", response.version()),"length":response.content_length()}));
         if status.is_redirection() {
             let location = response
                 .headers()
@@ -315,11 +330,13 @@ async fn download_range_probe(
             ));
         }
         let mut bytes = 0;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| "Download probe body failed")?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(|error| {
+            format!(
+                "Range body failed after {bytes} bytes at {offset}; timeout={}; route={}",
+                error.is_timeout(),
+                json!(hops)
+            )
+        })? {
             bytes += chunk.len();
             if bytes > 1024 {
                 return Err("Range response exceeded requested length".into());

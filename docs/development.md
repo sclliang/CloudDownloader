@@ -48,7 +48,7 @@ cargo fmt --manifest-path src-tauri/Cargo.toml --check
 - `src-tauri/src/drive_commands.rs`：个人文件和上传任务命令。
 - `src-tauri/src/upload.rs`：分片并发、重试、暂停续传和文件校验。
 - `src-tauri/src/verification.rs`：仅开发构建启用的真实账号验证程序；只上传生成的测试文件。
-- `src-tauri/src/verification_downloads.rs`：按显式参数启动的 123 / 夸克下载验证，使用独立任务数据库与下载目录。
+- `src-tauri/src/verification_downloads.rs`：按显式参数启动的百度、123 和夸克下载验证，使用独立任务数据库与下载目录。
 - `third-party/notices/`：第三方许可资料。
 
 aria2 的固定版本和校验值见 `third-party/notices/README.txt`。本项目未复制或运行 LinkSwift 脚本。

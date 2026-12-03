@@ -27,12 +27,12 @@
 
 ## 下载
 
-最新版本 **0.5.9** 增加 123 云盘新版下载接口兼容，统一夸克下载凭据与重试，并减少批量下载准备时的重复请求。
+最新版本 **0.5.10** 修复百度网盘大文件下载过程中连接减少、速度下降的问题。下载中的百度任务会显示实际连接数。
 
 | Windows 安装版 · 推荐                 | 便携版                                 |
 | :------------------------------------ | :------------------------------------- |
 | 自动创建快捷方式，适合日常使用。      | 解压即可运行，保留完整目录结构。       |
-| **[↓ 下载 v0.5.9 安装包][installer]** | **[↓ 下载 v0.5.9 便携 ZIP][portable]** |
+| **[↓ 下载 v0.5.10 安装包][installer]** | **[↓ 下载 v0.5.10 便携 ZIP][portable]** |
 
 [全部版本与更新说明][releases] · [SHA-256 校验文件][checksums]
 
@@ -135,7 +135,7 @@ npm run tauri dev -- --no-watch
 
 ## 文档与致谢
 
-[使用指南](docs/usage.md) · [开发文档](docs/development.md) · [验证记录](VERIFICATION.md) · [更新说明](docs/release-0.5.9.md) · [第三方许可](third-party/notices/)
+[使用指南](docs/usage.md) · [开发文档](docs/development.md) · [验证记录](VERIFICATION.md) · [更新说明](docs/release-0.5.10.md) · [第三方许可](third-party/notices/)
 
 界面布局与蓝白配色参考 [Motrix](https://github.com/agalwood/Motrix)，保留本项目的统一下载入口与多网盘工作区。
 
@@ -143,7 +143,7 @@ npm run tauri dev -- --no-watch
 
 <p align="center"><sub>sixunited · 作者 <a href="https://github.com/sclliang">sclliang</a></sub></p>
 
-[installer]: https://github.com/sclliang/CloudDownloader/releases/download/v0.5.9/CloudDownloader_0.5.9_x64-setup.exe
-[portable]: https://github.com/sclliang/CloudDownloader/releases/download/v0.5.9/CloudDownloader-0.5.9-win-x64.zip
-[checksums]: https://github.com/sclliang/CloudDownloader/releases/download/v0.5.9/SHA256SUMS-0.5.9.txt
+[installer]: https://github.com/sclliang/CloudDownloader/releases/download/v0.5.10/CloudDownloader_0.5.10_x64-setup.exe
+[portable]: https://github.com/sclliang/CloudDownloader/releases/download/v0.5.10/CloudDownloader-0.5.10-win-x64.zip
+[checksums]: https://github.com/sclliang/CloudDownloader/releases/download/v0.5.10/SHA256SUMS-0.5.10.txt
 [releases]: https://github.com/sclliang/CloudDownloader/releases

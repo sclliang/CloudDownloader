@@ -97,7 +97,10 @@ impl Session {
         }
         let url = match self.provider {
             Provider::Quark => self.transport.download(share, file, token).await?,
-            Provider::Baidu => self.baidu_download(share, file, token).await?,
+            Provider::Baidu => {
+                let link = self.baidu_download(share, file, token).await?;
+                return self.baidu_download_descriptor(link).await;
+            }
             Provider::Pan123 => self.pan123_download(file, Some(share)).await?,
             Provider::C139 => self.c139_share_download(share, file).await?,
             Provider::Pan115 => unreachable!(),
@@ -146,7 +149,7 @@ impl Session {
             headers,
             user_agent: match self.provider {
                 Provider::Quark => crate::quark::DOWNLOAD_AGENT,
-                Provider::Baidu => "pan.baidu.com",
+                Provider::Baidu => baidu::BAIDU_DOWNLOAD_AGENT,
                 _ => crate::quark::USER_AGENT,
             }
             .into(),

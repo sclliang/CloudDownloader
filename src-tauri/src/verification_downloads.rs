@@ -17,6 +17,91 @@ pub(super) fn directory() -> &'static PathBuf {
         .get_or_init(|| super::output_dir().join(format!("downloads-{}", uuid::Uuid::new_v4())))
 }
 
+pub(super) fn baidu_source() -> Result<OwnSource, String> {
+    let input = std::env::var("CLOUD_VERIFY_BAIDU_SOURCE")
+        .map_err(|_| "请指定允许复测的百度个人网盘文件")?;
+    let source: OwnSource = serde_json::from_str(&input).map_err(|_| "百度测试文件信息无效")?;
+    if source.file.is_dir || source.file.size == 0 || source.account_id.is_empty() {
+        return Err("请选择单个非空百度个人网盘文件".into());
+    }
+    Ok(source)
+}
+
+pub(super) async fn baidu_throughput(app: &tauri::AppHandle) -> Result<Value, String> {
+    use std::io::Write;
+    let source = baidu_source()?;
+    let state = app.state::<AppState>();
+    let output = directory().join("files");
+    std::fs::create_dir(&output).map_err(|e| e.to_string())?;
+    state
+        .store
+        .lock()
+        .unwrap()
+        .set_setting("download_dir", &output.to_string_lossy())?;
+    let session = session::connect(app, Provider::Baidu).await?;
+    session.baidu_identity(Some(&source.account_id)).await?;
+    let fresh = session
+        .drive_meta(std::slice::from_ref(&source.file.path))
+        .await?;
+    if !matches!(fresh.as_slice(), [f] if f.id == source.file.id && f.path == source.file.path
+        && !f.is_dir && f.size == source.file.size && f.md5 == source.file.md5)
+    {
+        return Err("百度测试文件已变化".into());
+    }
+    let mut log =
+        std::fs::File::create(directory().join("throughput.csv")).map_err(|e| e.to_string())?;
+    writeln!(log, "elapsed_ms,status,completed,bytes_per_sec,connections")
+        .map_err(|e| e.to_string())?;
+    let start = std::time::Instant::now();
+    let tasks = crate::drive_commands::drive_enqueue(
+        app.get_webview_window("main").ok_or("主窗口缺失")?,
+        app.clone(),
+        app.state::<AppState>(),
+        source.account_id,
+        fresh,
+    )
+    .await?;
+    let [task] = tasks.as_slice() else {
+        return Err("未创建唯一的测试任务".into());
+    };
+    loop {
+        let current = state
+            .store
+            .lock()
+            .unwrap()
+            .task(&task.id)?
+            .ok_or("测试任务缺失")?;
+        writeln!(
+            log,
+            "{},{},{},{},{}",
+            start.elapsed().as_millis(),
+            current.status,
+            current.completed,
+            current.speed,
+            current.connections
+        )
+        .map_err(|e| e.to_string())?;
+        match current.status.as_str() {
+            "complete" => {
+                let elapsed = start.elapsed().as_millis();
+                if current.completed != source.file.size {
+                    return Err("完整下载文件大小不匹配".into());
+                }
+                let checked = check_file(&current, Some(&source.file.md5)).await?;
+                return Ok(json!({"bytes":current.completed,"elapsedMs":elapsed,
+                    "md5Matched":checked["md5Matched"],"directory":directory()}));
+            }
+            "error" => return Err(current.error),
+            "paused" | "cancelled" => return Err("百度测试下载已停止".into()),
+            _ => {}
+        }
+        if start.elapsed() > Duration::from_secs(3600) {
+            return Err("百度下载复测超时".into());
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 pub(super) async fn run(app: &tauri::AppHandle) -> Result<Value, String> {
     let selected = std::env::var("CLOUD_VERIFY_CASES").unwrap_or_default();
     let selected = selected
@@ -318,37 +403,40 @@ async fn wait_and_check(
         if current.iter().all(|task| task.status == "complete") {
             let mut checked = Vec::new();
             for task in current {
-                let path = PathBuf::from(&task.directory).join(&task.name);
-                let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
-                if size != task.size || size != task.file.size {
-                    return Err("完整下载文件大小不匹配".into());
-                }
-                let digest = tauri::async_runtime::spawn_blocking(move || {
-                    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-                    let mut digest = md5::Md5::new();
-                    let mut buffer = vec![0; 256 * 1024];
-                    loop {
-                        let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
-                        if n == 0 {
-                            break;
-                        }
-                        digest.update(&buffer[..n]);
-                    }
-                    Ok::<_, String>(format!("{:x}", digest.finalize()))
-                })
-                .await
-                .map_err(|e| e.to_string())??;
-                let expected = hashes.get(&task.file.id).filter(|hash| !hash.is_empty());
-                if expected.is_some_and(|hash| !hash.eq_ignore_ascii_case(&digest)) {
-                    return Err("完整下载文件 MD5 不匹配".into());
-                }
-                checked.push(
-                    json!({"bytes":size,"sizeMatched":true,"md5Matched":expected.map(|_|true)}),
-                );
+                checked
+                    .push(check_file(&task, hashes.get(&task.file.id).map(String::as_str)).await?);
             }
             return Ok(checked);
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     Err("下载验证超时".into())
+}
+
+async fn check_file(task: &Task, expected: Option<&str>) -> Result<Value, String> {
+    let path = PathBuf::from(&task.directory).join(&task.name);
+    let size = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
+    if size != task.size || size != task.file.size {
+        return Err("完整下载文件大小不匹配".into());
+    }
+    let digest = tauri::async_runtime::spawn_blocking(move || {
+        let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+        let mut digest = md5::Md5::new();
+        let mut buffer = vec![0; 256 * 1024];
+        loop {
+            let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buffer[..n]);
+        }
+        Ok::<_, String>(format!("{:x}", digest.finalize()))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let expected = expected.filter(|hash| !hash.is_empty());
+    if expected.is_some_and(|hash| !hash.eq_ignore_ascii_case(&digest)) {
+        return Err("完整下载文件 MD5 不匹配".into());
+    }
+    Ok(json!({"bytes":size,"sizeMatched":true,"md5Matched":expected.map(|_|true)}))
 }

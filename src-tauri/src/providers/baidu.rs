@@ -1,7 +1,10 @@
-use super::{number, text, Session};
+use super::{host_matches, number, text, Download, Session};
 use crate::model::*;
 use reqwest::cookie::CookieStore;
+use reqwest::header::{ACCEPT_ENCODING, LOCATION, RANGE, REFERER, USER_AGENT};
 use serde_json::{json, Value};
+
+pub(super) const BAIDU_DOWNLOAD_AGENT: &str = "pan.baidu.com";
 
 pub(super) fn check(data: Value) -> Result<Value, String> {
     match data.get("errno").and_then(Value::as_i64) {
@@ -22,6 +25,52 @@ pub(super) fn check(data: Value) -> Result<Value, String> {
 }
 
 impl Session {
+    pub(super) async fn baidu_download_descriptor(
+        &self,
+        mut address: String,
+    ) -> Result<Download, String> {
+        let client = self.no_redirect()?;
+        // The personal and share APIs can return a login-domain gateway rather
+        // than a file. Resolve it once for all ranges. The jar scopes cookies to
+        // each gateway, and the final descriptor selects headers for the CDN.
+        for _ in 0..=5 {
+            let url = super::validate_download(Provider::Baidu, &address)?;
+            if !host_matches(url.host_str().unwrap_or_default(), "baidu.com") {
+                return self.download_descriptor(address);
+            }
+            let request = client
+                .get(self.endpoint(url.as_str()))
+                .header(USER_AGENT, BAIDU_DOWNLOAD_AGENT)
+                .header(REFERER, "https://pan.baidu.com/")
+                .header(ACCEPT_ENCODING, "identity")
+                .header(RANGE, "bytes=0-0");
+            let response = crate::network::send_read_request(request)
+                .await
+                .map_err(|_| "无法连接百度下载入口，请稍后重试")?;
+            let status = response.status();
+            if status.is_redirection() {
+                let location = response
+                    .headers()
+                    .get(LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or("百度下载跳转缺少地址")?;
+                address = url
+                    .join(location)
+                    .map_err(|_| "百度下载跳转地址无效")?
+                    .into();
+            } else if status.is_success() || status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                // A direct response (including an empty file) needs the original URL.
+                return self.download_descriptor(address);
+            } else {
+                return Err(crate::download_errors::http_status_message(
+                    status.as_u16(),
+                    false,
+                ));
+            }
+        }
+        Err("百度下载跳转次数过多，请稍后重试".into())
+    }
+
     pub(super) fn baidu_get(&self, path: &str) -> reqwest::RequestBuilder {
         self.transport
             .client

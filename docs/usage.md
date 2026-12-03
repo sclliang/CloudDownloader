@@ -1,8 +1,8 @@
 # 使用指南
 
-下载 CloudDownloader 0.5.9。[Windows 安装版](https://github.com/sclliang/CloudDownloader/releases/download/v0.5.9/CloudDownloader_0.5.9_x64-setup.exe) · [便携版](https://github.com/sclliang/CloudDownloader/releases/download/v0.5.9/CloudDownloader-0.5.9-win-x64.zip) · [SHA-256 校验文件](https://github.com/sclliang/CloudDownloader/releases/download/v0.5.9/SHA256SUMS-0.5.9.txt) · [发布说明](https://github.com/sclliang/CloudDownloader/releases/tag/v0.5.9)
+下载 CloudDownloader 0.5.10。[Windows 安装版](https://github.com/sclliang/CloudDownloader/releases/download/v0.5.10/CloudDownloader_0.5.10_x64-setup.exe) · [便携版](https://github.com/sclliang/CloudDownloader/releases/download/v0.5.10/CloudDownloader-0.5.10-win-x64.zip) · [SHA-256 校验文件](https://github.com/sclliang/CloudDownloader/releases/download/v0.5.10/SHA256SUMS-0.5.10.txt) · [发布说明](https://github.com/sclliang/CloudDownloader/releases/tag/v0.5.10)
 
-1. 推荐运行 `CloudDownloader_0.5.9_x64-setup.exe` 中文安装包，默认安装到当前用户目录并创建快捷方式，缺少 WebView2 时会从微软下载运行时。也可解压便携版压缩包后运行 `CloudDownloader.exe`，移动时保留完整目录结构。
+1. 推荐运行 `CloudDownloader_0.5.10_x64-setup.exe` 中文安装包，默认安装到当前用户目录并创建快捷方式，缺少 WebView2 时会从微软下载运行时。也可解压便携版压缩包后运行 `CloudDownloader.exe`，移动时保留完整目录结构。
 2. 「新建下载」只有一个输入框：粘贴 HTTP/HTTPS 文件直链、网盘分享文字或 `magnet:?xt=urn:btih:…` 磁力链接，程序自动识别类型，点击「解析链接」预览文件。也可点击「导入种子」选择本地 `.torrent` 文件，种子的 HTTP/HTTPS 地址直接粘贴即可。
 3. 网盘分享自动识别提取码，可手动补充。需要登录的网盘在官方窗口自行完成登录；蓝奏云、优享版和 UC 分享可先尝试免登录，服务端要求登录时再连接账号。
 4. 普通文件可改文件名及连接数；网盘和 BT 可以选择文件，网盘还可浏览子文件夹。确认保存目录后点击「开始下载」。磁力解析可取消，获取元数据阶段不下载文件内容。
@@ -74,7 +74,7 @@
 
 - 八个网盘使用独立的 WebView2 登录资料，下载任务标注来源。115 额外使用当前 Windows 用户的 DPAPI 加密保存登录 Cookie，并在打开官方页面前恢复会话，同一网盘的并发请求会等待恢复完成；正常退出时再次保存，网页登录账号退出后清除缓存。升级后请登录一次以建立该缓存，服务端使登录失效时仍需重新登录。
 - 支持目录分页、文件夹递归下载、同名文件编号、Windows 文件名清理。
-- 最多同时下载 3 个文件；八个网盘的分享及个人网盘下载每文件最多 16 路连接，最小分段 1 MiB，普通链接按所选连接数下载。
+- 最多同时下载 3 个文件；八个网盘的分享及个人网盘下载每文件最多 16 路连接，最小分段 1 MiB，普通链接按所选连接数下载。百度任务在下载时显示实际连接数，任务速度为各路合计。
 - 记录保存在 SQLite；网盘账号 Cookie、网页登录令牌和网盘临时下载地址不写入任务记录。123 的随机设备标识保存在本机设置中，跨重启保持一致。
 - 密码和验证码只在官方页面中输入。网页登录会话只用于对应网盘的请求。
 - 下载引擎只监听本机，每次启动使用随机 RPC 密钥，并随主程序退出。

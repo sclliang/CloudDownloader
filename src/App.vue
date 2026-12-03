@@ -902,6 +902,17 @@ onUnmounted(() => {
                     : "单连接 · 服务器不支持分段，恢复时从头下载"
                 }}
               </p>
+              <p
+                v-if="
+                  task.share.provider === 'baidu' &&
+                  !task.direct &&
+                  !task.bt &&
+                  task.status === 'active'
+                "
+                class="direct-task-detail"
+              >
+                {{ task.connections || 0 }} 路连接
+              </p>
               <p v-if="task.error" class="task-error">{{ task.error }}</p>
             </div>
             <div

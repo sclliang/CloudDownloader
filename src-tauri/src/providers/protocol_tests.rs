@@ -792,6 +792,66 @@ async fn fixture(
 }
 
 #[tokio::test]
+async fn baidu_ranges_use_the_resolved_cdn_without_forwarding_gateway_cookies() {
+    let gateway = "https://d.pcs.baidu.com/file/entry";
+    let cdn = "https://nd7.baidupcs.com/file?token=opaque%2Fvalue";
+    let redirect = |location: &str| {
+        json!({
+            "__fixture_status": 302, "__fixture_body": "", "__fixture_headers": {"Location":location}
+        })
+    };
+    let (session, server) = fixture(Provider::Baidu, vec![redirect("next"), redirect(cdn)]).await;
+    session.transport.jar.add_cookie_str(
+        "BDUSS=fixture; Domain=baidu.com; Path=/; Secure",
+        &gateway.parse().unwrap(),
+    );
+    let download = session
+        .baidu_download_descriptor(gateway.into())
+        .await
+        .unwrap();
+    assert_eq!(download.url, cdn);
+    assert_eq!(download.headers, ["Referer: https://pan.baidu.com/"]);
+    let requests = server.await.unwrap();
+    assert_eq!(requests[1].target, "/file/next");
+    for request in requests {
+        assert_eq!(request.headers["range"], "bytes=0-0");
+        assert_eq!(request.headers["user-agent"], download.user_agent);
+        assert_eq!(request.headers["accept-encoding"], "identity");
+    }
+
+    let (session, server) = fixture(
+        Provider::Baidu,
+        vec![redirect("https://unrelated.example/file")],
+    )
+    .await;
+    assert!(session
+        .baidu_download_descriptor(gateway.into())
+        .await
+        .is_err());
+    assert_eq!(server.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn baidu_gateway_preserves_direct_files_and_reports_access_and_rate_limits() {
+    let gateway = "https://d.pcs.baidu.com/file/entry";
+    for status in [200, 206, 416, 403, 429] {
+        let (session, server) = fixture(
+            Provider::Baidu,
+            vec![json!({
+                "__fixture_status":status, "__fixture_body":""
+            })],
+        )
+        .await;
+        let result = session.baidu_download_descriptor(gateway.into()).await;
+        match status {
+            403 | 429 => assert!(result.err().unwrap().contains(&format!("HTTP {status}"))),
+            _ => assert_eq!(result.unwrap().url, gateway),
+        }
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn pan123_v2_uses_validated_candidate_nodes_and_falls_back_to_legacy_routes() {
     let file = ShareFile {
         id: "42".into(),
