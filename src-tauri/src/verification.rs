@@ -24,6 +24,8 @@ pub fn database_path(normal: PathBuf) -> Result<PathBuf, String> {
             "--verify-download-optimizations"
                 | "--verify-baidu-download-probe"
                 | "--verify-baidu-throughput"
+                | "--verify-baidu-upload-throughput"
+                | "--verify-baidu-speed-probe"
         )
     }) {
         std::fs::create_dir_all(downloads::directory()).map_err(|e| e.to_string())?;
@@ -61,6 +63,10 @@ pub fn start(app: tauri::AppHandle, mode: String) {
             download_probe(&app).await
         } else if mode == "--verify-baidu-throughput" {
             downloads::baidu_throughput(&app).await
+        } else if mode == "--verify-baidu-upload-throughput" {
+            upload_throughput(&app).await
+        } else if mode == "--verify-baidu-speed-probe" {
+            baidu_speed_probe(&app).await
         } else if mode == "--verify-baidu-checks" {
             extra_checks(&app).await
         } else if mode == "--verify-baidu-permanent-share" {
@@ -85,6 +91,10 @@ pub fn start(app: tauri::AppHandle, mode: String) {
                 "baidu-download-probe.json"
             } else if mode == "--verify-baidu-throughput" {
                 "baidu-throughput.json"
+            } else if mode == "--verify-baidu-upload-throughput" {
+                "baidu-upload-throughput.json"
+            } else if mode == "--verify-baidu-speed-probe" {
+                "baidu-speed-probe.json"
             } else if mode == "--verify-baidu-permanent-share" {
                 "baidu-permanent-share.json"
             } else if mode == "--verify-baidu-checks" {
@@ -224,8 +234,589 @@ async fn pan115_cookie_fixture(app: &tauri::AppHandle, restoring: bool) -> Resul
 fn output_dir() -> PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.verification")
 }
+
+async fn upload_throughput(app: &tauri::AppHandle) -> Result<Value, String> {
+    use std::io::Write;
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let window = app
+        .get_webview_window("main")
+        .ok_or("main window missing")?;
+    let session = session::connect(app, Provider::Baidu).await?;
+    let identity = session.baidu_identity(None).await?;
+    let concurrency = std::env::var("CLOUD_VERIFY_BAIDU_UPLOAD_CONCURRENCY")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(crate::upload::DEFAULT_PER_FILE_CONCURRENCY);
+    if !crate::upload::valid_concurrency(concurrency) {
+        return Err("上传测速并发只能选择 1、2、4、8、16 或 32".into());
+    }
+    let suffix = uuid::Uuid::new_v4().simple().to_string()[..8].to_string();
+    let abort_after_secs = std::env::var("CLOUD_VERIFY_BAIDU_UPLOAD_SECONDS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| (1..=120).contains(value));
+    let remote_dir = if abort_after_secs.is_some() {
+        "/".to_string()
+    } else {
+        format!("/CloudDownloader-测速-{suffix}")
+    };
+    if abort_after_secs.is_none() {
+        drive_commands::drive_mkdir(
+            window.clone(),
+            app.clone(),
+            identity.account_id.clone(),
+            "/".into(),
+            remote_dir.trim_start_matches('/').into(),
+        )
+        .await?;
+    }
+    let local_path = if let Some(path) = std::env::var_os("CLOUD_VERIFY_BAIDU_UPLOAD_FILE") {
+        let path = PathBuf::from(path);
+        if !path.is_file() {
+            return Err("上传测速文件不存在".into());
+        }
+        path
+    } else {
+        let megabytes = std::env::var("CLOUD_VERIFY_BAIDU_UPLOAD_MB")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .filter(|value| (1..=8192).contains(value))
+            .unwrap_or(192);
+        let path = dir.join(format!("upload-benchmark-{suffix}.bin"));
+        let target = megabytes * 1024 * 1024;
+        let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+        let mut state =
+            u64::from_le_bytes(uuid::Uuid::new_v4().as_bytes()[..8].try_into().unwrap());
+        let mut buffer = vec![0u8; 1024 * 1024];
+        let mut written = 0u64;
+        while written < target {
+            for chunk in buffer.chunks_exact_mut(8) {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                chunk.copy_from_slice(&state.to_le_bytes());
+            }
+            let take = (target - written).min(buffer.len() as u64) as usize;
+            file.write_all(&buffer[..take]).map_err(|e| e.to_string())?;
+            written += take as u64;
+        }
+        path
+    };
+    let csv_path = dir.join("upload-throughput-samples.csv");
+    let mut log = std::fs::File::create(&csv_path).map_err(|e| e.to_string())?;
+    writeln!(
+        log,
+        "elapsed_ms,status,completed,bytes_per_sec,completed_parts,total_parts"
+    )
+    .map_err(|e| e.to_string())?;
+    let tasks = drive_commands::upload_enqueue(
+        window.clone(),
+        app.clone(),
+        app.state(),
+        identity.account_id,
+        remote_dir.clone(),
+        vec![local_path.to_string_lossy().into()],
+        concurrency,
+    )
+    .await?;
+    let id = tasks.first().ok_or("未创建上传测试任务")?.id.clone();
+    let start = std::time::Instant::now();
+    let mut active_started: Option<std::time::Instant> = None;
+    let mut sample_speeds = Vec::new();
+    let mut peak_speed = 0u64;
+    let mut pausing = false;
+    loop {
+        let task = app
+            .state::<AppState>()
+            .store
+            .lock()
+            .unwrap()
+            .uploads()?
+            .into_iter()
+            .find(|task| task.id == id)
+            .ok_or("上传任务缺失")?;
+        if task.status == "active" {
+            if active_started.is_none() {
+                active_started = Some(std::time::Instant::now());
+            }
+            peak_speed = peak_speed.max(task.speed);
+            sample_speeds.push(task.speed);
+            if let Some(seconds) = abort_after_secs {
+                if !pausing
+                    && active_started
+                        .map(|started| started.elapsed() >= Duration::from_secs(seconds))
+                        .unwrap_or(false)
+                {
+                    drive_commands::upload_action(
+                        window.clone(),
+                        app.clone(),
+                        app.state(),
+                        id.clone(),
+                        "pause".into(),
+                    )
+                    .await?;
+                    pausing = true;
+                }
+            }
+        }
+        let _ = writeln!(
+            log,
+            "{},{},{},{},{},{}",
+            start.elapsed().as_millis(),
+            task.status,
+            task.completed,
+            task.speed,
+            task.done.iter().filter(|done| **done).count(),
+            task.hashes.len()
+        );
+        let _ = log.flush();
+        let summary = |aborted: bool, task: &crate::upload::UploadRecord| {
+            let average = if sample_speeds.is_empty() {
+                0.0
+            } else {
+                sample_speeds.iter().sum::<u64>() as f64
+                    / sample_speeds.len() as f64
+                    / (1024.0 * 1024.0)
+            };
+            json!({
+                "ok": true,
+                "aborted": aborted,
+                "bytes": task.size,
+                "confirmedBytes": task.completed,
+                "elapsedMs": start.elapsed().as_millis(),
+                "sampledSeconds": sample_speeds.len(),
+                "averageMiBPerSec": average,
+                "peakMiBPerSec": peak_speed as f64 / (1024.0 * 1024.0),
+                "lastMiBPerSec": sample_speeds.last().copied().unwrap_or(0) as f64 / (1024.0 * 1024.0),
+                "blockSize": task.block_size,
+                "concurrency": task.concurrency,
+                "completedParts": task.done.iter().filter(|done| **done).count(),
+                "totalParts": task.hashes.len(),
+                "hostMode": std::env::var("CLOUD_VERIFY_BAIDU_HOST_MODE").unwrap_or_else(|_| "discover".into()),
+                "field": std::env::var("CLOUD_VERIFY_BAIDU_UPLOAD_FIELD").unwrap_or_else(|_| "file".into()),
+                "vip": std::env::var("CLOUD_VERIFY_BAIDU_UPLOAD_VIP").unwrap_or_else(|_| "1".into()),
+                "localFile": local_path.to_string_lossy(),
+                "remoteDir": remote_dir,
+                "samplesCsv": csv_path
+            })
+        };
+        match task.status.as_str() {
+            "complete" => return Ok(summary(false, &task)),
+            "error" => return Err(format!("上传测速失败：{}", task.error)),
+            "paused" | "cancelled" if pausing => return Ok(summary(true, &task)),
+            "paused" | "cancelled" => return Err("上传测速已停止".into()),
+            _ => {}
+        }
+        if start.elapsed() > Duration::from_secs(7200) {
+            if !pausing {
+                let _ = drive_commands::upload_action(
+                    window.clone(),
+                    app.clone(),
+                    app.state(),
+                    id.clone(),
+                    "pause".into(),
+                )
+                .await;
+            }
+            return Err("上传测速超时".into());
+        }
+        tokio::time::sleep(Duration::from_millis(if pausing { 200 } else { 1000 })).await;
+    }
+}
 fn record_step(step: &str) {
     let _ = std::fs::write(output_dir().join("current-step.txt"), step);
+}
+
+const NETDISK_PROBE_AGENT: &str =
+    "netdisk;P2SP;3.0.0.8;netdisk;11.12.3;ANG-AN00;android-android;10.0;JSbridge4.4.0;jointBridge;1.1.0;";
+
+async fn speed_variant_urls(
+    urls: &[String],
+    headers: &[String],
+    size: u64,
+    user_agent: &str,
+    cookie: Option<String>,
+    connections: usize,
+    duration: Duration,
+) -> Value {
+    use std::sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc,
+    };
+    if urls.is_empty() {
+        return json!({"error": "no URLs"});
+    }
+    let client = match reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(20))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => return json!({"error": error.to_string()}),
+    };
+    let bytes = Arc::new(AtomicU64::new(0));
+    let errors = Arc::new(AtomicUsize::new(0));
+    let next_offset = Arc::new(AtomicU64::new(0));
+    let chunk_size = 1024 * 1024u64;
+    let started = std::time::Instant::now();
+    let mut tasks = Vec::new();
+    for worker in 0..connections {
+        let client = client.clone();
+        let url = urls[worker % urls.len()].clone();
+        let headers = headers.to_vec();
+        let user_agent = user_agent.to_string();
+        let cookie = cookie.clone();
+        let bytes = bytes.clone();
+        let errors = errors.clone();
+        let next_offset = next_offset.clone();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                let offset = next_offset.fetch_add(chunk_size, Ordering::Relaxed);
+                if offset >= size {
+                    return;
+                }
+                let end = (offset + chunk_size - 1).min(size - 1);
+                let mut request = client
+                    .get(&url)
+                    .header("User-Agent", &user_agent)
+                    .header("Range", format!("bytes={offset}-{end}"))
+                    .header("Accept-Encoding", "identity");
+                for header in &headers {
+                    if let Some((key, value)) = header.split_once(':') {
+                        request = request.header(key.trim(), value.trim());
+                    }
+                }
+                if let Some(cookie) = &cookie {
+                    request = request.header("Cookie", cookie);
+                }
+                match request.send().await {
+                    Ok(mut response) if response.status().is_success() => loop {
+                        match response.chunk().await {
+                            Ok(Some(chunk)) => {
+                                bytes.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                            }
+                            Ok(None) => break,
+                            Err(_) => {
+                                errors.fetch_add(1, Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    },
+                    Ok(_) => {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    Err(_) => {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                }
+            }
+        }));
+    }
+    tokio::time::sleep(duration).await;
+    for task in &tasks {
+        task.abort();
+    }
+    let _ = futures_util::future::join_all(tasks).await;
+    let elapsed = started.elapsed().as_secs_f64().max(0.001);
+    let total = bytes.load(Ordering::Relaxed);
+    json!({
+        "bytes": total,
+        "elapsedMs": started.elapsed().as_millis(),
+        "MiBPerSec": total as f64 / elapsed / (1024.0 * 1024.0),
+        "connections": connections,
+        "urlCount": urls.len(),
+        "errors": errors.load(Ordering::Relaxed)
+    })
+}
+
+async fn speed_variant(
+    descriptor: &crate::providers::Download,
+    size: u64,
+    user_agent: &str,
+    cookie: Option<String>,
+    connections: usize,
+    duration: Duration,
+) -> Value {
+    speed_variant_urls(
+        std::slice::from_ref(&descriptor.url),
+        &descriptor.headers,
+        size,
+        user_agent,
+        cookie,
+        connections,
+        duration,
+    )
+    .await
+}
+
+async fn baidu_locatedownload_probe(
+    session: &crate::providers::Session,
+    uid: &str,
+    path: &str,
+    bduss: &str,
+) -> Result<Vec<String>, String> {
+    use md5::Digest;
+    let devuid = format!(
+        "{}|0",
+        format!("{:x}", md5::Md5::digest(bduss.as_bytes())).to_uppercase()
+    );
+    let bduss_sha1 = format!("{:x}", sha1::Sha1::digest(bduss.as_bytes()));
+    let time = crate::model::now();
+    let mut hasher = sha1::Sha1::new();
+    hasher.update(bduss_sha1.as_bytes());
+    hasher.update(uid.as_bytes());
+    hasher.update(b"ebrcUYiuxaZv2XGu7KIYKxUrqfnOfpDF");
+    hasher.update(time.to_string().as_bytes());
+    hasher.update(devuid.as_bytes());
+    let rand = format!("{:x}", hasher.finalize());
+    let data: Value = session
+        .json(
+            session
+                .transport
+                .client
+                .post("https://d.pcs.baidu.com/rest/2.0/pcs/file")
+                .header("User-Agent", NETDISK_PROBE_AGENT)
+                .header("Referer", "https://pan.baidu.com/disk/main")
+                .query(&[
+                    ("ant", "1"),
+                    ("check_blue", "1"),
+                    ("es", "1"),
+                    ("esl", "1"),
+                    ("app_id", "250528"),
+                    ("method", "locatedownload"),
+                    ("path", path),
+                    ("ver", "4.0"),
+                    ("clienttype", "17"),
+                    ("channel", "0"),
+                    ("apn_id", "1_0"),
+                    ("freeisp", "0"),
+                    ("queryfree", "0"),
+                    ("use", "0"),
+                    ("time", &time.to_string()),
+                    ("rand", &rand),
+                    ("devuid", &devuid),
+                    ("cuid", &devuid),
+                ]),
+        )
+        .await?;
+    let mut urls = Vec::new();
+    if let Some(items) = data["urls"].as_array() {
+        for item in items {
+            if item["encrypt"].as_i64().unwrap_or(0) == 0 {
+                if let Some(url) = item["url"].as_str().filter(|url| !url.is_empty()) {
+                    urls.push(url.to_string());
+                }
+            }
+        }
+    }
+    Ok(urls)
+}
+
+async fn baidu_speed_probe(app: &tauri::AppHandle) -> Result<Value, String> {
+    use reqwest::cookie::CookieStore;
+    let session = session::connect(app, Provider::Baidu).await?;
+    let identity = session.baidu_identity(None).await?;
+    let wanted = std::env::var("CLOUD_VERIFY_DOWNLOAD_NAME").ok();
+    let listing = session.drive_list("/", 1, "").await?;
+    let file = listing
+        .files
+        .into_iter()
+        .filter(|file| {
+            !file.is_dir
+                && file.size > 64 * 1024 * 1024
+                && wanted.as_deref().is_none_or(|name| file.name == name)
+        })
+        .max_by_key(|file| file.size)
+        .ok_or("未找到用于测速的百度大文件")?;
+    let source = OwnSource {
+        account_id: identity.account_id.clone(),
+        file: file.clone(),
+    };
+    let descriptor = session.drive_download(&source).await?;
+    let cookie_url: url::Url = "https://pan.baidu.com/".parse().unwrap();
+    let cookie_header = session
+        .transport
+        .jar
+        .cookies(&cookie_url)
+        .and_then(|value| value.to_str().ok().map(String::from));
+    let cookies = cookie_header.clone();
+    let bduss = cookie_header
+        .as_deref()
+        .unwrap_or_default()
+        .split(';')
+        .filter_map(|part| part.trim().strip_prefix("BDUSS="))
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    let locatedownload = if bduss.is_empty() {
+        json!({"error": "BDUSS cookie missing"})
+    } else {
+        match baidu_locatedownload_probe(&session, &identity.account_id, &file.path, &bduss).await {
+            Ok(urls) => {
+                let hosts: Vec<_> = urls
+                    .iter()
+                    .filter_map(|url| {
+                        url::Url::parse(url)
+                            .ok()
+                            .and_then(|url| url.host_str().map(String::from))
+                    })
+                    .collect();
+                let schemes: Vec<_> = urls
+                    .iter()
+                    .filter_map(|url| {
+                        url::Url::parse(url)
+                            .ok()
+                            .map(|url| url.scheme().to_string())
+                    })
+                    .collect();
+                let https_urls: Vec<String> = urls
+                    .iter()
+                    .filter(|url| url.starts_with("https://"))
+                    .cloned()
+                    .collect();
+                let http_urls: Vec<String> = urls
+                    .iter()
+                    .filter(|url| url.starts_with("http://"))
+                    .cloned()
+                    .collect();
+                let headers = vec!["Referer: https://pan.baidu.com/".to_string()];
+                let single = if let Some(url) = https_urls.first() {
+                    json!(
+                        speed_variant_urls(
+                            std::slice::from_ref(url),
+                            &headers,
+                            file.size,
+                            NETDISK_PROBE_AGENT,
+                            None,
+                            32,
+                            Duration::from_secs(6),
+                        )
+                        .await
+                    )
+                } else {
+                    Value::Null
+                };
+                let multi = if https_urls.is_empty() {
+                    Value::Null
+                } else {
+                    json!(
+                        speed_variant_urls(
+                            &https_urls,
+                            &headers,
+                            file.size,
+                            NETDISK_PROBE_AGENT,
+                            None,
+                            48,
+                            Duration::from_secs(6),
+                        )
+                        .await
+                    )
+                };
+                let http_single = if let Some(url) = http_urls.first() {
+                    json!(
+                        speed_variant_urls(
+                            std::slice::from_ref(url),
+                            &headers,
+                            file.size,
+                            NETDISK_PROBE_AGENT,
+                            None,
+                            32,
+                            Duration::from_secs(6),
+                        )
+                        .await
+                    )
+                } else {
+                    Value::Null
+                };
+                let http_multi = if http_urls.is_empty() {
+                    Value::Null
+                } else {
+                    json!(
+                        speed_variant_urls(
+                            &http_urls,
+                            &headers,
+                            file.size,
+                            NETDISK_PROBE_AGENT,
+                            None,
+                            48,
+                            Duration::from_secs(6),
+                        )
+                        .await
+                    )
+                };
+                json!({
+                    "urlCount": urls.len(),
+                    "hosts": hosts,
+                    "schemes": schemes,
+                    "single": single,
+                    "multi48": multi,
+                    "httpSingle32": http_single,
+                    "httpMulti48": http_multi
+                })
+            }
+            Err(error) => json!({"error": error}),
+        }
+    };
+    let upload_hosts = session.baidu_upload_hosts().await;
+    let locate = session
+        .json(
+            session
+                .transport
+                .client
+                .get("https://d.pcs.baidu.com/rest/2.0/pcs/file")
+                .timeout(Duration::from_secs(8))
+                .header("Referer", "https://pan.baidu.com/disk/main")
+                .query(&[
+                    ("method", "locateupload"),
+                    ("upload_version", "2.0"),
+                    ("app_id", "250528"),
+                    ("channel", "chunlei"),
+                    ("clienttype", "0"),
+                    ("web", "1"),
+                ]),
+        )
+        .await
+        .ok()
+        .map(|data| {
+            json!({
+                "errno": data.get("errno"),
+                "servers": data["servers"].as_array().map(|items| items.len()),
+                "server": data["server"].as_array().map(|items| items.len()),
+                "host": data.get("host").is_some()
+            })
+        });
+    let duration = Duration::from_secs(6);
+    let mut variants = serde_json::Map::new();
+    for (label, agent, cookie, connections) in [
+        ("pan-16", "pan.baidu.com", None, 16usize),
+        ("pan-32", "pan.baidu.com", None, 32),
+        ("netdisk-32", NETDISK_PROBE_AGENT, None, 32),
+        (
+            "netdisk-cookie-32",
+            NETDISK_PROBE_AGENT,
+            cookies.clone(),
+            32,
+        ),
+    ] {
+        variants.insert(
+            label.into(),
+            speed_variant(&descriptor, file.size, agent, cookie, connections, duration).await,
+        );
+    }
+    Ok(json!({
+        "file": file.name,
+        "size": file.size,
+        "resolvedHost": url::Url::parse(&descriptor.url).ok().and_then(|url| url.host_str().map(String::from)),
+        "hasCookies": cookies.is_some(),
+        "uploadHostCount": upload_hosts.len(),
+        "uploadHosts": upload_hosts,
+        "locateUploadResponse": locate,
+        "locateDownload": locatedownload,
+        "variants": variants
+    }))
 }
 
 // Read-only cloud verification; the optional engine check uses an isolated local
@@ -696,10 +1287,13 @@ async fn extra_checks(app: &tauri::AppHandle) -> Result<Value, String> {
         session
             .upload_part(
                 &identity.token,
+                crate::providers::baidu_drive::BAIDU_UPLOAD_FALLBACK_HOST,
                 &guard_path,
                 &pre.upload_id,
                 0,
-                guard_bytes.clone(),
+                0,
+                reqwest::Body::from(guard_bytes.clone()),
+                guard_bytes.len() as u64,
             )
             .await?;
         session
@@ -730,10 +1324,13 @@ async fn extra_checks(app: &tauri::AppHandle) -> Result<Value, String> {
         session
             .upload_part(
                 &identity.token,
+                crate::providers::baidu_drive::BAIDU_UPLOAD_FALLBACK_HOST,
                 &guard_path,
                 &pre.upload_id,
                 0,
-                replacement.clone(),
+                0,
+                reqwest::Body::from(replacement.clone()),
+                replacement.len() as u64,
             )
             .await?;
         if session

@@ -59,6 +59,7 @@ type Task = {
   uploadSpeed?: number;
   direct?: { url: string; connections: number; rangeSupported: boolean } | null;
   connections?: number;
+  requestedConnections?: number | null;
   own?: { accountId: string } | null;
   share: Share;
   id: string;
@@ -75,6 +76,7 @@ type Snapshot = {
   accounts: Account[];
   tasks: Task[];
   downloadDir: string;
+  baiduDownloadConnections: number;
   engineRunning: boolean;
   engineError: string;
   uploads: UploadTask[];
@@ -93,6 +95,7 @@ const state = ref<Snapshot>({
   })),
   tasks: [],
   downloadDir: "",
+  baiduDownloadConnections: 32,
   engineRunning: false,
   engineError: "",
   uploads: [],
@@ -314,6 +317,14 @@ async function chooseDirectory() {
   if (typeof path === "string") {
     await invoke("set_directory", { path });
     await refresh();
+  }
+}
+async function setBaiduConnections(value: number) {
+  try {
+    await invoke("set_baidu_download_connections", { connections: value });
+    state.value.baiduDownloadConnections = value;
+  } catch (e) {
+    error.value = String(e);
   }
 }
 async function downloadsCreated(tasks: { status: string; error: string }[]) {
@@ -590,6 +601,8 @@ onUnmounted(() => {
         <DrivePanel
           v-if="driveProvider === 'baidu'"
           :download-dir="state.downloadDir"
+          :baidu-connections="state.baiduDownloadConnections"
+          @update-baidu-connections="setBaiduConnections"
           @notice="notice"
           @error="error = $event"
           @login="login('baidu')"
@@ -689,6 +702,8 @@ onUnmounted(() => {
           ref="downloadBox"
           :accounts="state.accounts"
           :download-dir="state.downloadDir"
+          :baidu-connections="state.baiduDownloadConnections"
+          @update-baidu-connections="setBaiduConnections"
           @login="login"
           @created="downloadsCreated"
           @directory="chooseDirectory"
@@ -912,6 +927,9 @@ onUnmounted(() => {
                 class="direct-task-detail"
               >
                 {{ task.connections || 0 }} 路连接
+                <template v-if="task.requestedConnections"
+                  >· 目标 {{ task.requestedConnections }} 路</template
+                >
               </p>
               <p v-if="task.error" class="task-error">{{ task.error }}</p>
             </div>

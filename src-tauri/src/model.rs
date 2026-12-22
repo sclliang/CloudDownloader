@@ -104,6 +104,19 @@ pub fn host_matches(host: &str, domain: &str) -> bool {
     host == domain || host.ends_with(&format!(".{domain}"))
 }
 
+pub const BAIDU_DOWNLOAD_CONNECTIONS: [u8; 3] = [16, 32, 64];
+pub const BAIDU_DEFAULT_DOWNLOAD_CONNECTIONS: u8 = 32;
+
+pub fn valid_baidu_download_connections(value: u8) -> bool {
+    BAIDU_DOWNLOAD_CONNECTIONS.contains(&value)
+}
+
+pub fn parse_baidu_download_connections(raw: Option<&str>) -> u8 {
+    raw.and_then(|value| value.parse::<u8>().ok())
+        .filter(|value| valid_baidu_download_connections(*value))
+        .unwrap_or(BAIDU_DEFAULT_DOWNLOAD_CONNECTIONS)
+}
+
 pub const PAN123_SHARE_DOMAINS: &str = include_str!("../../src/pan123-share-domains.txt");
 
 pub fn pan123_share_host(host: &str) -> bool {
@@ -186,6 +199,8 @@ pub struct Task {
     pub direct: Option<DirectSource>,
     #[serde(default)]
     pub connections: u32,
+    #[serde(default)]
+    pub requested_connections: Option<u8>,
     #[serde(default)]
     pub connection_retries: u8,
     #[serde(default)]
@@ -273,6 +288,7 @@ pub struct Snapshot {
     pub accounts: Vec<Account>,
     pub tasks: Vec<Task>,
     pub download_dir: String,
+    pub baidu_download_connections: u8,
     pub engine_running: bool,
     pub engine_error: String,
     pub uploads: Vec<crate::upload::UploadView>,
@@ -335,7 +351,19 @@ mod tests {
         assert_eq!(task.upload_speed, 0);
         assert!(task.own.is_none());
         assert_eq!(task.connections, 0);
+        assert_eq!(task.requested_connections, None);
         assert_eq!(task.share.provider, Provider::Quark);
+    }
+
+    #[test]
+    fn baidu_download_connection_setting_is_validated() {
+        assert_eq!(parse_baidu_download_connections(Some("64")), 64);
+        for raw in [None, Some(""), Some("8"), Some("128"), Some("bad")] {
+            assert_eq!(
+                parse_baidu_download_connections(raw),
+                BAIDU_DEFAULT_DOWNLOAD_CONNECTIONS
+            );
+        }
     }
     #[test]
     fn file_names_cannot_escape_directory_or_use_devices() {

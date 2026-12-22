@@ -25,15 +25,23 @@ pub fn http_status_message(status: u16, direct: bool) -> String {
     format!("{description}（HTTP {status}）")
 }
 
-pub fn message(code: &str, detail: &str, direct: bool) -> String {
+fn status_from_detail(detail: &str) -> Option<u16> {
     // aria2 details can contain signed URLs. Extract only the numeric HTTP status;
     // never persist or display the raw engine response.
     static HTTP_STATUS: OnceLock<regex::Regex> = OnceLock::new();
-    let status = HTTP_STATUS
+    HTTP_STATUS
         .get_or_init(|| regex::Regex::new(r"\bstatus=(\d{3})\b").unwrap())
         .captures(detail)
-        .and_then(|c| c[1].parse::<u16>().ok());
-    if let Some(status) = status {
+        .and_then(|c| c[1].parse::<u16>().ok())
+}
+
+pub fn baidu_retryable_failure(code: &str, detail: &str) -> bool {
+    transient_connection_failure(code, detail)
+        || matches!(status_from_detail(detail), Some(403 | 429 | 500..=599))
+}
+
+pub fn message(code: &str, detail: &str, direct: bool) -> String {
+    if let Some(status) = status_from_detail(detail) {
         return http_status_message(status, direct);
     }
     if transient_connection_failure(code, detail) {

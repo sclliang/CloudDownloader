@@ -8,6 +8,7 @@ mod drive_commands;
 mod engine;
 mod migration;
 mod model;
+mod native_download;
 mod network;
 mod pan115_session;
 mod providers;
@@ -42,6 +43,7 @@ struct AppState {
     engine_error: Mutex<String>,
     accounts: Mutex<Vec<Account>>,
     resolving: tokio::sync::Mutex<()>,
+    downloads: native_download::DownloadManager,
     uploads: upload::UploadManager,
     session_cache_error: Mutex<String>,
     exiting: AtomicBool,
@@ -148,10 +150,13 @@ fn snapshot(window: WebviewWindow, state: State<'_, AppState>) -> Result<Snapsho
         .unwrap()
         .as_mut()
         .is_some_and(Engine::alive);
+    let baidu_download_connections =
+        parse_baidu_download_connections(store.setting("baidu_download_connections").as_deref());
     Ok(Snapshot {
         accounts: state.accounts.lock().unwrap().clone(),
         tasks: store.tasks()?,
         download_dir: store.setting("download_dir").unwrap_or_default(),
+        baidu_download_connections,
         engine_running,
         engine_error: state.engine_error.lock().unwrap().clone(),
         uploads: store.uploads()?.into_iter().map(Into::into).collect(),
@@ -175,6 +180,23 @@ fn set_directory(
         .lock()
         .unwrap()
         .set_setting("download_dir", &path)
+}
+
+#[tauri::command]
+fn set_baidu_download_connections(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    connections: u8,
+) -> Result<(), String> {
+    trusted(&window)?;
+    if !valid_baidu_download_connections(connections) {
+        return Err("百度下载连接数只能选择 16、32 或 64".into());
+    }
+    state
+        .store
+        .lock()
+        .unwrap()
+        .set_setting("baidu_download_connections", &connections.to_string())
 }
 
 enum PreparedSource {
@@ -233,7 +255,7 @@ async fn start_task(
             {
                 return Err("种子缓存与任务文件清单不一致，请重新导入种子".into());
             }
-            return rpc(state)?.add_bt(&data, &task).await;
+            return rpc(state)?.add_bt(&data, &task).await.map(Some);
         }
         if let Some(source) = &mut task.direct {
             let metadata = match prepared {
@@ -251,7 +273,8 @@ async fn start_task(
             task.file.size = metadata.size;
             return rpc(state)?
                 .add_direct(source, &task.directory, &task.name)
-                .await;
+                .await
+                .map(Some);
         }
         let download = match prepared {
             Some(PreparedSource::Share { session, token }) => {
@@ -301,21 +324,34 @@ async fn start_task(
             }
             task.size = size;
         }
+        if task.share.provider == Provider::Baidu {
+            task.gid = None;
+            task.status = "waiting".into();
+            task.error.clear();
+            state.store.lock().unwrap().save(&task)?;
+            state.downloads.start(app.clone(), task.clone(), download)?;
+            return Ok(None);
+        }
         let gid = rpc(state)?.add_cloud(&task, &download).await?;
-        Ok::<String, String>(gid)
+        Ok::<Option<String>, String>(Some(gid))
     }
     .await;
     match result {
-        Ok(gid) => {
+        Ok(Some(gid)) => {
             task.gid = Some(gid);
             task.status = "waiting".into();
+            state.store.lock().unwrap().save(&task)?;
+        }
+        Ok(None) => {
+            let _ = app.emit_to("main", "tasks-changed", ());
+            return Ok(task);
         }
         Err(error) => {
             task.status = "error".into();
             task.error = error;
+            state.store.lock().unwrap().save(&task)?;
         }
     }
-    state.store.lock().unwrap().save(&task)?;
     let _ = app.emit_to("main", "tasks-changed", ());
     Ok(task)
 }
@@ -439,6 +475,16 @@ async fn enqueue(
             own: None,
             direct: None,
             connections: 0,
+            requested_connections: (share.provider == Provider::Baidu).then(|| {
+                parse_baidu_download_connections(
+                    state
+                        .store
+                        .lock()
+                        .unwrap()
+                        .setting("baidu_download_connections")
+                        .as_deref(),
+                )
+            }),
             connection_retries: 0,
             bt: None,
             upload_speed: 0,
@@ -683,6 +729,7 @@ pub fn run() {
                         .collect(),
                 ),
                 resolving: tokio::sync::Mutex::new(()),
+                downloads: native_download::DownloadManager::default(),
                 uploads: upload::UploadManager::default(),
                 session_cache_error: Mutex::new(String::new()),
                 exiting: AtomicBool::new(false),
@@ -722,6 +769,7 @@ pub fn run() {
             parse_link,
             snapshot,
             set_directory,
+            set_baidu_download_connections,
             enqueue,
             direct_commands::enqueue_direct,
             download_commands::inspect_download,

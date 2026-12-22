@@ -1374,6 +1374,21 @@ button.directory:hover {
 .drive-selection small {
   color: var(--muted);
 }
+.drive-connection-setting {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.drive-connection-setting select {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+  padding: 7px 9px;
+}
 .drive-empty {
   display: flex;
   flex-direction: column;

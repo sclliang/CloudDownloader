@@ -15,6 +15,87 @@ pub struct Precreate {
     pub complete: bool,
 }
 
+pub const BAIDU_UPLOAD_FALLBACK_HOST: &str = "d.pcs.baidu.com";
+
+pub fn valid_upload_host(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let address = if raw.contains("://") {
+        raw.to_string()
+    } else {
+        format!("https://{raw}")
+    };
+    let url = url::Url::parse(&address).ok()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || !matches!(url.path(), "" | "/")
+    {
+        return None;
+    }
+    let host = url.host_str()?.to_ascii_lowercase();
+    (host == "pcs.baidu.com" || host.ends_with(".pcs.baidu.com")).then_some(host)
+}
+
+pub fn parse_upload_hosts(data: &Value) -> Vec<String> {
+    let mut hosts = Vec::new();
+    let mut add = |raw: &str| {
+        if let Some(host) = valid_upload_host(raw) {
+            if !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+    };
+    if let Some(servers) = data["servers"].as_array() {
+        for server in servers {
+            if let Some(raw) = server["server"].as_str().or_else(|| server.as_str()) {
+                add(raw);
+            }
+        }
+    }
+    if let Some(servers) = data["server"].as_array() {
+        for server in servers {
+            if let Some(raw) = server.as_str() {
+                add(raw);
+            }
+        }
+    }
+    if let Some(raw) = data["host"].as_str() {
+        add(raw);
+    }
+    if !hosts.iter().any(|host| host == BAIDU_UPLOAD_FALLBACK_HOST) {
+        hosts.push(BAIDU_UPLOAD_FALLBACK_HOST.into());
+    }
+    hosts
+}
+
+fn upload_form_field() -> &'static str {
+    #[cfg(debug_assertions)]
+    if std::env::var("CLOUD_VERIFY_BAIDU_UPLOAD_FIELD")
+        .ok()
+        .as_deref()
+        == Some("uploadedfile")
+    {
+        return "uploadedfile";
+    }
+    "file"
+}
+
+fn upload_vip_param() -> &'static str {
+    #[cfg(debug_assertions)]
+    if std::env::var("CLOUD_VERIFY_BAIDU_UPLOAD_VIP")
+        .ok()
+        .as_deref()
+        == Some("0")
+    {
+        return "0";
+    }
+    "1"
+}
+
 pub fn remote_path(path: &str) -> Result<(), String> {
     if !path.starts_with('/')
         || path.contains('\\')
@@ -390,36 +471,85 @@ impl Session {
         })
     }
 
+    pub async fn baidu_upload_hosts(&self) -> Vec<String> {
+        #[cfg(debug_assertions)]
+        if std::env::var("CLOUD_VERIFY_BAIDU_HOST_MODE")
+            .ok()
+            .as_deref()
+            == Some("fixed")
+        {
+            return vec![BAIDU_UPLOAD_FALLBACK_HOST.into()];
+        }
+        let fallback = vec![BAIDU_UPLOAD_FALLBACK_HOST.to_string()];
+        let request = self
+            .transport
+            .client
+            .get("https://d.pcs.baidu.com/rest/2.0/pcs/file")
+            .timeout(Duration::from_secs(8))
+            .header("Referer", "https://pan.baidu.com/disk/main")
+            .query(&[
+                ("method", "locateupload"),
+                ("upload_version", "2.0"),
+                ("app_id", "250528"),
+                ("channel", "chunlei"),
+                ("clienttype", "0"),
+                ("web", "1"),
+            ]);
+        match self.json(request).await {
+            Ok(data) if data.get("errno").and_then(Value::as_i64).unwrap_or(0) == 0 => {
+                let hosts = parse_upload_hosts(&data);
+                if hosts.is_empty() {
+                    fallback
+                } else {
+                    hosts
+                }
+            }
+            _ => fallback,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn upload_part(
         &self,
         token: &str,
+        host: &str,
         path: &str,
         upload_id: &str,
         index: usize,
-        bytes: Vec<u8>,
+        offset: u64,
+        body: reqwest::Body,
+        length: u64,
     ) -> Result<String, String> {
-        let response = self
-            .json(
-                self.transport
-                    .client
-                    .post("https://d.pcs.baidu.com/rest/2.0/pcs/superfile2")
-                    .timeout(Duration::from_secs(180))
-                    .header("Referer", "https://pan.baidu.com/disk/main")
-                    .query(&[
-                        ("method", "upload"),
-                        ("type", "tmpfile"),
-                        ("app_id", "250528"),
-                        ("channel", "chunlei"),
-                        ("clienttype", "0"),
-                        ("web", "1"),
-                        ("bdstoken", token),
-                        ("path", path),
-                        ("uploadid", upload_id),
-                    ])
-                    .query(&[("partseq", index)])
-                    .multipart(Form::new().part("file", Part::bytes(bytes).file_name("blob"))),
-            )
-            .await?;
+        let host = valid_upload_host(host).ok_or("百度上传节点无效")?;
+        let partseq = index.to_string();
+        let partoffset = offset.to_string();
+        let part = Part::stream_with_length(body, length)
+            .file_name("blob")
+            .mime_str("application/octet-stream")
+            .map_err(|_| "上传请求构造失败")?;
+        let form = Form::new().part(upload_form_field(), part);
+        let request = self
+            .transport
+            .client
+            .post(format!("https://{host}/rest/2.0/pcs/superfile2"))
+            .timeout(Duration::from_secs(600))
+            .header("Referer", "https://pan.baidu.com/disk/main")
+            .query(&[
+                ("method", "upload"),
+                ("type", "tmpfile"),
+                ("app_id", "250528"),
+                ("channel", "chunlei"),
+                ("clienttype", "0"),
+                ("web", "1"),
+                ("bdstoken", token),
+                ("path", path),
+                ("uploadid", upload_id),
+                ("partseq", &partseq),
+                ("partoffset", &partoffset),
+                ("vip", upload_vip_param()),
+            ])
+            .multipart(form);
+        let response = self.json(request).await?;
         if response.get("error_code").is_some() || response.get("errno").is_some() {
             check(response.clone())?;
         }
@@ -466,6 +596,30 @@ mod tests {
         for path in ["relative", "/a/../b", "/a\\b", "/a\0b"] {
             assert!(remote_path(path).is_err());
         }
+    }
+
+    #[test]
+    fn upload_hosts_are_limited_to_baidu_pcs_over_https() {
+        let data = json!({
+            "errno": 0,
+            "servers": [
+                {"server": "https://c.pcs.baidu.com/"},
+                {"server": "c.pcs.baidu.com"},
+                {"server": "http://d.pcs.baidu.com"},
+                {"server": "https://pcs.baidu.com.evil.test"},
+                {"server": "https://user@c.pcs.baidu.com"},
+                {"server": "https://pan.baidu.com"}
+            ],
+            "server": ["d.pcs.baidu.com"]
+        });
+        assert_eq!(
+            parse_upload_hosts(&data),
+            vec!["c.pcs.baidu.com", "d.pcs.baidu.com"]
+        );
+        assert_eq!(
+            parse_upload_hosts(&json!({"servers": []})),
+            vec![BAIDU_UPLOAD_FALLBACK_HOST]
+        );
     }
 
     #[test]

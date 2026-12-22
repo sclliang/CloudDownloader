@@ -1,6 +1,6 @@
 [package]
 name = "clouddownloader"
-version = "0.5.10"
+version = "0.5.11"
 description = "Cloud file and transfer manager for Windows"
 authors = ["sclliang"]
 edition = "2021"
@@ -40,6 +40,7 @@ regex = "1"
 url = "2"
 percent-encoding = "2"
 base64 = "0.22"
+bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crc32fast = "1"
 aes = "0.8"

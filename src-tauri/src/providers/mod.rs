@@ -25,6 +25,7 @@ pub struct Session {
     pub test_endpoint: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct Download {
     pub url: String,
     pub headers: Vec<String>,
@@ -149,7 +150,7 @@ impl Session {
             headers,
             user_agent: match self.provider {
                 Provider::Quark => crate::quark::DOWNLOAD_AGENT,
-                Provider::Baidu => baidu::BAIDU_DOWNLOAD_AGENT,
+                Provider::Baidu => baidu::download_agent(),
                 _ => crate::quark::USER_AGENT,
             }
             .into(),

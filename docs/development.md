@@ -26,7 +26,28 @@ cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo fmt --manifest-path src-tauri/Cargo.toml --check
 ```
 
-测试包含真实 aria2 与本地 HTTP 服务的多连接并发、暂停、引擎重启、更换地址续传、非分段服务器回退和逐字节一致性验证，以及上传分片重试、源文件变化检测、检查点恢复、旧数据库迁移、网盘识别、错误处理、下载域名边界和 Windows 文件名处理。真实百度上传、续传、下载和分享的验证结果见[验证记录](../VERIFICATION.md)；自动测试不会使用网盘账号。
+测试包含真实 aria2 与本地 HTTP 服务的多连接并发、暂停、引擎重启、更换地址续传、非分段服务器回退和逐字节一致性验证，百度独立分段下载器的 24 路并发与续传状态验证，以及上传流式请求长度、分片重试、源文件变化检测、检查点恢复、自适应分片兼容、上传节点域名校验、旧数据库迁移、网盘识别、错误处理、下载域名边界和 Windows 文件名处理。真实百度上传、续传、下载和分享的验证结果见[验证记录](../VERIFICATION.md)；自动测试不会使用网盘账号。
+
+## 百度传输测速验证
+
+仅开发构建启用，使用独立任务数据库和输出目录，不会导出账号 Cookie：
+
+```powershell
+# 下载：同一文件按 16、32、64 路顺序测试，输出 baidu-throughput.json 和 throughput-{n}.csv
+$env:CLOUD_VERIFY_BAIDU_SOURCE = '<OwnSource JSON>'
+$env:CLOUD_VERIFY_BAIDU_CONNECTIONS = '16,32,64'
+# 可选：$env:CLOUD_VERIFY_BAIDU_UA = 'netdisk'（默认 pan.baidu.com）
+cargo run --manifest-path src-tauri/Cargo.toml -- --verify-baidu-throughput
+
+# 上传：可用 CLOUD_VERIFY_BAIDU_UPLOAD_FILE 指定大文件，否则按 UPLOAD_MB 生成测试文件
+$env:CLOUD_VERIFY_BAIDU_UPLOAD_CONCURRENCY = '8'       # 1/2/4/8/16/32
+$env:CLOUD_VERIFY_BAIDU_BLOCK_MB = '16'                # 4/16/64，用于对比分片大小
+$env:CLOUD_VERIFY_BAIDU_HOST_MODE = 'discover'         # discover 或 fixed
+# 可选：CLOUD_VERIFY_BAIDU_UPLOAD_FIELD=uploadedfile、CLOUD_VERIFY_BAIDU_UPLOAD_VIP=0
+cargo run --manifest-path src-tauri/Cargo.toml -- --verify-baidu-upload-throughput
+```
+
+测速结果写入 `.verification/baidu-throughput.json`、`.verification/upload-throughput-samples.csv` 等文件。和官方客户端对比时请使用同一账号、同一网络和同一文件；上传测速会在百度网盘创建独立的「CloudDownloader-测速-」目录，测速后可手动清理。
 
 ## 目录
 
@@ -37,6 +58,7 @@ cargo fmt --manifest-path src-tauri/Cargo.toml --check
 - `src-tauri/src/migration.rs`：旧资料迁移。
 - `src-tauri/src/lib.rs`：任务调度和 Tauri 命令。
 - `src-tauri/src/engine.rs`：aria2 进程、RPC 和传输测试。
+- `src-tauri/src/native_download.rs`：百度网盘独立分段下载器，支持 16/32/64 路连接、429 限流降级和 `.cdstate` 续传。
 - `src-tauri/src/network.rs`：网盘只读请求的连接重试与证书错误处理。
 - `src/DownloadBox.vue`：统一下载输入、文件预览与 BT 参数界面。
 - `src-tauri/src/bt.rs`、`download_commands.rs`：链接分类、种子校验、磁力元数据和 BT 任务。

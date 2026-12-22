@@ -87,6 +87,7 @@ fn task(directory: &Path, torrent: &bt::Torrent) -> Task {
         own: None,
         direct: None,
         connections: 0,
+        requested_connections: None,
         connection_retries: 0,
         upload_speed: 0,
         bt: Some(BtSource {

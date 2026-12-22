@@ -29,16 +29,49 @@ pub(super) fn baidu_source() -> Result<OwnSource, String> {
 
 pub(super) async fn baidu_throughput(app: &tauri::AppHandle) -> Result<Value, String> {
     use std::io::Write;
-    let source = baidu_source()?;
+    let session = session::connect(app, Provider::Baidu).await?;
+    let source = if std::env::var_os("CLOUD_VERIFY_BAIDU_SOURCE").is_some() {
+        baidu_source()?
+    } else if let Ok(path) = std::env::var("CLOUD_VERIFY_BAIDU_SOURCE_PATH") {
+        let name = path.rsplit('/').next().ok_or("百度测试文件路径无效")?;
+        let listing = session.drive_list("/", 1, name).await?;
+        let file = listing
+            .files
+            .into_iter()
+            .find(|file| !file.is_dir && file.path == path)
+            .ok_or("未找到指定的百度测试文件")?;
+        OwnSource {
+            account_id: listing.account_id,
+            file,
+        }
+    } else {
+        return Err("请指定允许复测的百度个人网盘文件".into());
+    };
     let state = app.state::<AppState>();
-    let output = directory().join("files");
-    std::fs::create_dir(&output).map_err(|e| e.to_string())?;
-    state
+    let configured = state
         .store
         .lock()
         .unwrap()
-        .set_setting("download_dir", &output.to_string_lossy())?;
-    let session = session::connect(app, Provider::Baidu).await?;
+        .setting("baidu_download_connections");
+    let requested = std::env::var("CLOUD_VERIFY_BAIDU_CONNECTIONS")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .filter_map(|part| part.trim().parse::<u8>().ok())
+                .collect::<Vec<_>>()
+        })
+        .filter(|values| !values.is_empty())
+        .unwrap_or_else(|| {
+            vec![crate::model::parse_baidu_download_connections(
+                configured.as_deref(),
+            )]
+        });
+    if requested
+        .iter()
+        .any(|value| !crate::model::valid_baidu_download_connections(*value))
+    {
+        return Err("百度下载复测连接数只能选择 16、32 或 64".into());
+    }
     session.baidu_identity(Some(&source.account_id)).await?;
     let fresh = session
         .drive_meta(std::slice::from_ref(&source.file.path))
@@ -48,58 +81,178 @@ pub(super) async fn baidu_throughput(app: &tauri::AppHandle) -> Result<Value, St
     {
         return Err("百度测试文件已变化".into());
     }
-    let mut log =
-        std::fs::File::create(directory().join("throughput.csv")).map_err(|e| e.to_string())?;
-    writeln!(log, "elapsed_ms,status,completed,bytes_per_sec,connections")
-        .map_err(|e| e.to_string())?;
-    let start = std::time::Instant::now();
-    let tasks = crate::drive_commands::drive_enqueue(
-        app.get_webview_window("main").ok_or("主窗口缺失")?,
-        app.clone(),
-        app.state::<AppState>(),
-        source.account_id,
-        fresh,
-    )
-    .await?;
-    let [task] = tasks.as_slice() else {
-        return Err("未创建唯一的测试任务".into());
-    };
-    loop {
-        let current = state
-            .store
-            .lock()
-            .unwrap()
-            .task(&task.id)?
-            .ok_or("测试任务缺失")?;
+    let abort_after_secs = std::env::var("CLOUD_VERIFY_BAIDU_DOWNLOAD_SECONDS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| (1..=120).contains(value));
+    let main = app.get_webview_window("main").ok_or("主窗口缺失")?;
+    let mut runs = serde_json::Map::new();
+    for connections in requested {
+        let output = directory().join(format!("files-{connections}"));
+        std::fs::create_dir_all(&output).map_err(|e| e.to_string())?;
+        {
+            let store = state.store.lock().unwrap();
+            store.set_setting("download_dir", &output.to_string_lossy())?;
+            store.set_setting("baidu_download_connections", &connections.to_string())?;
+        }
+        let csv_name = format!("throughput-{connections}.csv");
+        let mut log =
+            std::fs::File::create(directory().join(&csv_name)).map_err(|e| e.to_string())?;
         writeln!(
             log,
-            "{},{},{},{},{}",
-            start.elapsed().as_millis(),
-            current.status,
-            current.completed,
-            current.speed,
-            current.connections
+            "elapsed_ms,status,completed,bytes_per_sec,connections,retries"
         )
         .map_err(|e| e.to_string())?;
-        match current.status.as_str() {
-            "complete" => {
-                let elapsed = start.elapsed().as_millis();
-                if current.completed != source.file.size {
-                    return Err("完整下载文件大小不匹配".into());
-                }
-                let checked = check_file(&current, Some(&source.file.md5)).await?;
-                return Ok(json!({"bytes":current.completed,"elapsedMs":elapsed,
-                    "md5Matched":checked["md5Matched"],"directory":directory()}));
+        let start = std::time::Instant::now();
+        let tasks = match crate::drive_commands::drive_enqueue(
+            main.clone(),
+            app.clone(),
+            app.state::<AppState>(),
+            source.account_id.clone(),
+            fresh.clone(),
+        )
+        .await
+        {
+            Ok(tasks) => tasks,
+            Err(error) => {
+                runs.insert(
+                    connections.to_string(),
+                    json!({"ok": false, "error": error, "connectionsRequested": connections}),
+                );
+                continue;
             }
-            "error" => return Err(current.error),
-            "paused" | "cancelled" => return Err("百度测试下载已停止".into()),
-            _ => {}
-        }
-        if start.elapsed() > Duration::from_secs(3600) {
-            return Err("百度下载复测超时".into());
-        }
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        };
+        let [task] = tasks.as_slice() else {
+            return Err("未创建唯一的测试任务".into());
+        };
+        let mut sample_speeds = Vec::new();
+        let mut peak_speed = 0u64;
+        let mut pausing = false;
+        let outcome = loop {
+            let current = state
+                .store
+                .lock()
+                .unwrap()
+                .task(&task.id)?
+                .ok_or("测试任务缺失")?;
+            if current.status == "active" {
+                peak_speed = peak_speed.max(current.speed);
+                sample_speeds.push(current.speed);
+                if let Some(seconds) = abort_after_secs {
+                    if !pausing && start.elapsed() >= Duration::from_secs(seconds) {
+                        crate::task_actions::task_action(
+                            main.clone(),
+                            app.clone(),
+                            app.state::<AppState>(),
+                            task.id.clone(),
+                            crate::task_actions::Action::Pause,
+                            None,
+                        )
+                        .await?;
+                        pausing = true;
+                    }
+                }
+            }
+            let _ = writeln!(
+                log,
+                "{},{},{},{},{},{}",
+                start.elapsed().as_millis(),
+                current.status,
+                current.completed,
+                current.speed,
+                current.connections,
+                current.connection_retries
+            );
+            let _ = log.flush();
+            match current.status.as_str() {
+                "complete" => {
+                    let elapsed = start.elapsed().as_millis();
+                    if current.completed != source.file.size {
+                        break json!({
+                            "ok": false,
+                            "error": "完整下载文件大小不匹配",
+                            "connectionsRequested": connections,
+                            "elapsedMs": elapsed,
+                            "throughputCsv": csv_name
+                        });
+                    }
+                    let checked = check_file(&current, Some(&source.file.md5)).await?;
+                    let average = current.completed as f64
+                        / (elapsed as f64 / 1000.0).max(0.001)
+                        / (1024.0 * 1024.0);
+                    break json!({
+                        "ok": true,
+                        "connectionsRequested": connections,
+                        "bytes": current.completed,
+                        "elapsedMs": elapsed,
+                        "averageMiBPerSec": average,
+                        "md5Matched": checked["md5Matched"],
+                        "directory": output,
+                        "throughputCsv": csv_name
+                    });
+                }
+                "error" => {
+                    break json!({
+                        "ok": false,
+                        "connectionsRequested": connections,
+                        "error": current.error,
+                        "elapsedMs": start.elapsed().as_millis(),
+                        "throughputCsv": csv_name
+                    });
+                }
+                "paused" if pausing => {
+                    let average = if sample_speeds.is_empty() {
+                        0.0
+                    } else {
+                        sample_speeds.iter().sum::<u64>() as f64
+                            / sample_speeds.len() as f64
+                            / (1024.0 * 1024.0)
+                    };
+                    break json!({
+                        "ok": true,
+                        "aborted": true,
+                        "connectionsRequested": connections,
+                        "connections": current.connections,
+                        "sampledSeconds": sample_speeds.len(),
+                        "averageMiBPerSec": average,
+                        "peakMiBPerSec": peak_speed as f64 / (1024.0 * 1024.0),
+                        "lastMiBPerSec": sample_speeds.last().copied().unwrap_or(0) as f64 / (1024.0 * 1024.0),
+                        "completedBytes": current.completed,
+                        "retries": current.connection_retries,
+                        "elapsedMs": start.elapsed().as_millis(),
+                        "directory": output,
+                        "throughputCsv": csv_name
+                    });
+                }
+                "paused" | "cancelled" => {
+                    break json!({
+                        "ok": false,
+                        "connectionsRequested": connections,
+                        "error": "百度测试下载已停止",
+                        "elapsedMs": start.elapsed().as_millis(),
+                        "throughputCsv": csv_name
+                    });
+                }
+                _ => {}
+            }
+            if start.elapsed() > Duration::from_secs(3600) {
+                break json!({
+                    "ok": false,
+                    "connectionsRequested": connections,
+                    "error": "百度下载复测超时",
+                    "elapsedMs": start.elapsed().as_millis(),
+                    "throughputCsv": csv_name
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(if pausing { 200 } else { 1000 })).await;
+        };
+        runs.insert(connections.to_string(), outcome);
     }
+    Ok(json!({
+        "ua": std::env::var("CLOUD_VERIFY_BAIDU_UA").unwrap_or_else(|_| "pan.baidu.com".into()),
+        "runs": runs,
+        "directory": directory()
+    }))
 }
 
 pub(super) async fn run(app: &tauri::AppHandle) -> Result<Value, String> {

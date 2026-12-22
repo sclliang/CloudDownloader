@@ -120,6 +120,29 @@ fn cloud_engine_retry_is_bounded_and_preserves_user_pauses_and_permanent_failure
     assert!(!super::queue_connection_retry(
         &mut task, "active", "1", detail
     ));
+    task.share.provider = crate::Provider::Baidu;
+    task.connection_retries = 0;
+    assert!(super::queue_connection_retry(
+        &mut task,
+        "active",
+        "22",
+        "status=429"
+    ));
+    assert_eq!(task.connection_retries, 1);
+    task.connection_retries = 0;
+    assert!(super::queue_connection_retry(
+        &mut task,
+        "active",
+        "22",
+        "status=403"
+    ));
+    task.connection_retries = 0;
+    assert!(!super::queue_connection_retry(
+        &mut task,
+        "active",
+        "22",
+        "status=404"
+    ));
 }
 
 #[tokio::test]
@@ -148,6 +171,7 @@ async fn batches_control_only_recorded_tasks_and_report_individual_outcomes() {
         engine_error: Default::default(),
         accounts: Default::default(),
         resolving: Default::default(),
+        downloads: Default::default(),
         uploads: Default::default(),
         session_cache_error: Default::default(),
         exiting: Default::default(),

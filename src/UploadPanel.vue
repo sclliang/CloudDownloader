@@ -113,6 +113,8 @@ async function remove() {
             >{{ formatBytes(task.completed) }} /
             {{ formatBytes(task.size) }}</span
           ><span>{{ task.concurrency }} 路并发</span
+          ><span v-if="task.blockSize"
+            >{{ formatBytes(task.blockSize) }} 分片</span
           ><span v-if="task.totalParts"
             >分片 {{ task.completedParts }} / {{ task.totalParts }}</span
           ><span v-if="task.speed"

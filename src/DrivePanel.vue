@@ -28,7 +28,7 @@ import {
   formatSharePeriod,
   shareText,
 } from "./cloud";
-defineProps<{ downloadDir: string }>();
+defineProps<{ downloadDir: string; baiduConnections: number }>();
 const emit = defineEmits<{
   notice: [message: string];
   error: [message: string];
@@ -37,6 +37,7 @@ const emit = defineEmits<{
   uploaded: [];
   changed: [];
   directory: [];
+  updateBaiduConnections: [value: number];
 }>();
 const listing = ref<DriveListing | null>(null);
 const path = ref("/");
@@ -50,7 +51,7 @@ const loadError = ref("");
 const mode = ref<"" | "upload" | "share" | "mkdir">("");
 const uploadPaths = ref<string[]>([]);
 const uploadDirectory = ref("/");
-const concurrency = ref(4);
+const concurrency = ref(8);
 const folderName = ref("");
 const period = ref(7);
 const password = ref("");
@@ -129,6 +130,9 @@ async function load(target = path.value, more = false) {
 function navigate(target: string) {
   keyword.value = "";
   void load(target);
+}
+function changeConnections(event: Event) {
+  emit("updateBaiduConnections", Number((event.target as HTMLSelectElement).value));
 }
 function selectAll() {
   selected.value = allSelected.value
@@ -438,6 +442,17 @@ onUnmounted(() => {
         <small v-if="listing"
           >· 已加载 {{ listing.files.length }} 项</small
         ></span
+      ><label class="drive-connection-setting" title="单个百度下载任务的连接数"
+        >下载连接<select
+          :value="baiduConnections"
+          :disabled="actionBusy"
+          aria-label="百度下载连接数"
+          @change="changeConnections"
+        >
+          <option v-for="n in [16, 32, 64]" :key="n" :value="n">
+            {{ n }} 路
+          </option>
+        </select></label
       ><button
         class="secondary"
         :disabled="!selected.length || busy || actionBusy"
@@ -503,14 +518,14 @@ onUnmounted(() => {
           </ul>
           <label
             >每个文件的分片并发<select v-model.number="concurrency">
-              <option v-for="n in [1, 2, 4, 8]" :key="n" :value="n">
+              <option v-for="n in [1, 2, 4, 8, 16, 32]" :key="n" :value="n">
                 {{ n }} 路并发
               </option>
             </select></label
           >
           <p class="dialog-note">
-            最多同时上传 2 个文件，总分片并发不超过
-            8。遇到同名文件会提示处理，已有文件不会被覆盖。
+            最多同时上传 4 个文件，总分片并发不超过
+            32。大文件会自动使用更大分片，遇到同名文件会提示处理，已有文件不会被覆盖。
           </p></template
         >
         <template v-else-if="mode === 'mkdir'"

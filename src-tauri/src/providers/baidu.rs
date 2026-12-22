@@ -5,6 +5,16 @@ use reqwest::header::{ACCEPT_ENCODING, LOCATION, RANGE, REFERER, USER_AGENT};
 use serde_json::{json, Value};
 
 pub(super) const BAIDU_DOWNLOAD_AGENT: &str = "pan.baidu.com";
+#[cfg(debug_assertions)]
+const BAIDU_NETDISK_AGENT: &str = "netdisk;P2SP;3.0.0.8;netdisk;11.12.3;ANG-AN00;android-android;10.0;JSbridge4.4.0;jointBridge;1.1.0;";
+
+pub(super) fn download_agent() -> &'static str {
+    #[cfg(debug_assertions)]
+    if std::env::var("CLOUD_VERIFY_BAIDU_UA").ok().as_deref() == Some("netdisk") {
+        return BAIDU_NETDISK_AGENT;
+    }
+    BAIDU_DOWNLOAD_AGENT
+}
 
 pub(super) fn check(data: Value) -> Result<Value, String> {
     match data.get("errno").and_then(Value::as_i64) {
@@ -40,7 +50,7 @@ impl Session {
             }
             let request = client
                 .get(self.endpoint(url.as_str()))
-                .header(USER_AGENT, BAIDU_DOWNLOAD_AGENT)
+                .header(USER_AGENT, download_agent())
                 .header(REFERER, "https://pan.baidu.com/")
                 .header(ACCEPT_ENCODING, "identity")
                 .header(RANGE, "bytes=0-0");

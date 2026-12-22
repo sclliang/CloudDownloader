@@ -20,6 +20,7 @@ export type UploadTask = {
   localPath: string;
   remotePath: string;
   size: number;
+  blockSize: number;
   concurrency: number;
   status: string;
   error: string;

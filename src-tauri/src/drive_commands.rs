@@ -75,12 +75,15 @@ pub async fn drive_enqueue(
     {
         return Err("文件列表已变化，请刷新后重新选择".into());
     }
-    let directory = state
-        .store
-        .lock()
-        .unwrap()
-        .setting("download_dir")
-        .ok_or("请先选择下载目录")?;
+    let (directory, baidu_download_connections) = {
+        let store = state.store.lock().unwrap();
+        (
+            store.setting("download_dir").ok_or("请先选择下载目录")?,
+            parse_baidu_download_connections(
+                store.setting("baidu_download_connections").as_deref(),
+            ),
+        )
+    };
     let mut pending = fresh
         .into_iter()
         .map(|f| (f, PathBuf::from(&directory)))
@@ -174,6 +177,7 @@ pub async fn drive_enqueue(
             }),
             direct: None,
             connections: 0,
+            requested_connections: Some(baidu_download_connections),
             connection_retries: 0,
             bt: None,
             upload_speed: 0,
@@ -244,8 +248,8 @@ pub async fn upload_enqueue(
     concurrency: usize,
 ) -> Result<Vec<UploadView>, String> {
     trusted(&window)?;
-    if paths.is_empty() || paths.len() > 100 || !matches!(concurrency, 1 | 2 | 4 | 8) {
-        return Err("请选择 1 至 100 个文件，并使用 1、2、4 或 8 路并发".into());
+    if paths.is_empty() || paths.len() > 100 || !upload::valid_concurrency(concurrency) {
+        return Err("请选择 1 至 100 个文件，并使用 1、2、4、8、16 或 32 路并发".into());
     }
     remote_path(&directory)?;
     let _guard = state.resolving.lock().await;
@@ -288,6 +292,7 @@ pub async fn upload_enqueue(
             remote_path,
             account_id: account_id.clone(),
             size,
+            block_size: upload::block_size_for(size),
             modified_ns,
             concurrency,
             status: "waiting".into(),

@@ -542,10 +542,11 @@ dependencies = [
 
 [[package]]
 name = "clouddownloader"
-version = "0.5.10"
+version = "0.5.11"
 dependencies = [
  "aes",
  "base64 0.22.1",
+ "bytes",
  "cbc",
  "chrono",
  "crc32fast",

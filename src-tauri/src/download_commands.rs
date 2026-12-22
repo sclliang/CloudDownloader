@@ -119,6 +119,7 @@ async fn fetch_torrent(input: &str) -> Result<Vec<u8>, String> {
         .send()
         .await
         .map_err(|_| "获取种子文件失败，请检查网络和链接")?;
+    direct::check_browser_challenge(&response)?;
     if !response.status().is_success() {
         return Err(format!(
             "获取种子文件失败（HTTP {}）",
@@ -410,6 +411,7 @@ pub async fn enqueue_bt(
         own: None,
         direct: None,
         connections: 0,
+        requested_connections: None,
         connection_retries: 0,
         upload_speed: 0,
         bt: Some(BtSource {
@@ -496,6 +498,16 @@ mod tests {
                     let huge = request.starts_with("get /huge.torrent ");
                     let ordinary = request.starts_with("get /file.zip ");
                     let range = request.contains("range: bytes=0-0");
+                    if request.starts_with("get /challenge") {
+                        let status = if request.starts_with("get /challenge-ok.zip ") {
+                            "200 OK"
+                        } else {
+                            "403 Forbidden"
+                        };
+                        let response = format!("HTTP/1.1 {status}\r\ncf-mitigated: challenge\r\nContent-Type: text/html\r\nContent-Length: 7\r\nConnection: close\r\n\r\n<html/>");
+                        socket.write_all(response.as_bytes()).await.unwrap();
+                        return;
+                    }
                     // Explicit .torrent URLs must work even when Range is rejected.
                     if range && request.starts_with("get /seed.torrent ") {
                         socket.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
@@ -537,6 +549,16 @@ mod tests {
                     .unwrap(),
                 Inspection::Bt { .. }
             ));
+        }
+        for (route, status) in [
+            ("challenge.zip", 403),
+            ("challenge-ok.zip", 200),
+            ("challenge.torrent", 403),
+        ] {
+            let err = inspect_http(&base, &format!("http://{address}/{route}"))
+                .await
+                .unwrap_err();
+            assert!(err.contains("浏览器验证") && err.contains(&format!("HTTP {status}")));
         }
         assert!(matches!(
             inspect_http(&base, &format!("http://{address}/file.zip"))

@@ -49,12 +49,14 @@ type Created = { status: string; error: string };
 const props = defineProps<{
   accounts: { provider: Provider; loggedIn: boolean }[];
   downloadDir: string;
+  baiduConnections: number;
 }>();
 const emit = defineEmits<{
   login: [provider: Provider];
   created: [tasks: Created[]];
   directory: [];
   folder: [];
+  updateBaiduConnections: [value: number];
 }>();
 const text = ref("");
 const code = ref("");
@@ -126,6 +128,9 @@ const label = computed(() =>
           : "自动识别链接类型",
 );
 
+function changeBaiduConnections(event: Event) {
+  emit("updateBaiduConnections", Number((event.target as HTMLSelectElement).value));
+}
 function cancel() {
   version++;
   clearTimeout(timer);
@@ -465,6 +470,27 @@ async function download() {
           </div>
           <p v-if="!files.length" class="no-files">这个文件夹里没有文件</p>
         </div>
+        <template
+          v-if="result.kind === 'share' && detectedProvider === 'baidu'"
+        >
+          <div class="unified-options">
+            <label
+              >百度下载连接<select
+                :value="baiduConnections"
+                :disabled="adding"
+                aria-label="百度下载连接数"
+                @change="changeBaiduConnections"
+              >
+                <option v-for="n in [16, 32, 64]" :key="n" :value="n">
+                  最多 {{ n }} 路
+                </option>
+              </select></label
+            >
+          </div>
+          <p class="unified-hint">
+            连接数影响单个大文件的下载速度；遇到限流会自动降低连接数重试。
+          </p>
+        </template>
         <template v-if="result.kind === 'bt'">
           <div class="unified-options bt-options">
             <label

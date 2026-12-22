@@ -43,6 +43,8 @@ async fn stop_download(state: &AppState, task: &mut Task) -> Result<(), String> 
     if let Some(gid) = &task.gid {
         rpc(state)?.stop_for_removal(gid).await?;
         task.gid = None;
+    } else {
+        state.downloads.stop_and_wait(&task.id).await?;
     }
     Ok(())
 }
@@ -69,6 +71,8 @@ async fn apply_action(
                 rpc(state)?
                     .call("aria2.forcePause", vec![json!(gid)])
                     .await?;
+            } else {
+                state.downloads.pause(&task.id);
             }
         }
         Action::Resume => {
@@ -103,14 +107,18 @@ pub(super) fn queue_connection_retry(
     code: &str,
     detail: &str,
 ) -> bool {
-    if !matches!(
-        task.share.provider,
-        crate::Provider::Pan123 | crate::Provider::Quark
-    ) || task.direct.is_some()
+    let retryable = match task.share.provider {
+        crate::Provider::Baidu => crate::download_errors::baidu_retryable_failure(code, detail),
+        crate::Provider::Pan123 | crate::Provider::Quark => {
+            crate::download_errors::transient_connection_failure(code, detail)
+        }
+        _ => false,
+    };
+    if !retryable
+        || task.direct.is_some()
         || task.bt.is_some()
         || !matches!(previous_status, "active" | "waiting")
         || task.connection_retries >= 2
-        || !crate::download_errors::transient_connection_failure(code, detail)
     {
         return false;
     }

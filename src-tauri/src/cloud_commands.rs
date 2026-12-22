@@ -145,6 +145,16 @@ pub async fn cloud_enqueue(
             }),
             direct: None,
             connections: 0,
+            requested_connections: (provider == Provider::Baidu).then(|| {
+                parse_baidu_download_connections(
+                    state
+                        .store
+                        .lock()
+                        .unwrap()
+                        .setting("baidu_download_connections")
+                        .as_deref(),
+                )
+            }),
             connection_retries: 0,
             bt: None,
             upload_speed: 0,

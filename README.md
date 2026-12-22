@@ -27,12 +27,12 @@
 
 ## 下载
 
-最新版本 **0.5.10** 修复百度网盘大文件下载过程中连接减少、速度下降的问题。下载中的百度任务会显示实际连接数。
+最新版本 **0.5.11** 新增百度网盘 16/32/64 路独立分段下载和自适应分片、多节点并发上传，并改进续传与实时速度显示。
 
 | Windows 安装版 · 推荐                 | 便携版                                 |
 | :------------------------------------ | :------------------------------------- |
 | 自动创建快捷方式，适合日常使用。      | 解压即可运行，保留完整目录结构。       |
-| **[↓ 下载 v0.5.10 安装包][installer]** | **[↓ 下载 v0.5.10 便携 ZIP][portable]** |
+| **[↓ 下载 v0.5.11 安装包][installer]** | **[↓ 下载 v0.5.11 便携 ZIP][portable]** |
 
 [全部版本与更新说明][releases] · [SHA-256 校验文件][checksums]
 
@@ -61,9 +61,9 @@
 | :---------------------- | :--------------------------------------------------------------- |
 | **一个下载框**          | 粘贴直链、网盘分享或磁力链接，自动识别类型；也可导入本地种子。   |
 | **八个网盘**            | 浏览个人文件、解析分享、进入子文件夹、选择文件或文件夹下载。     |
-| **多连接与续传**        | HTTP / HTTPS 最多 16 路连接，支持分段检测、暂停、继续与重试。    |
+| **多连接与续传**        | 普通链接最多 16 路；百度网盘可选 16/32/64 路，支持分段检测、暂停、继续与重试。 |
 | **BT 磁力与种子**       | 支持 v1 / 混合种子、选文件下载、节点数设置、上传限速和可选做种。 |
-| **百度上传与分享**      | 分片上传、拖放文件、新建文件夹、创建分享与管理本机分享记录。     |
+| **百度上传与分享**      | 自适应分片、多节点并发上传、拖放文件、新建文件夹、创建分享与管理本机分享记录。 |
 | **日间 / Night 双主题** | 右上角一键切换并记住选择；关闭窗口后可在托盘继续下载。           |
 | **按需清理本地文件**    | 删除任务时自行选择是否删除本地文件，默认保留。                   |
 
@@ -135,7 +135,7 @@ npm run tauri dev -- --no-watch
 
 ## 文档与致谢
 
-[使用指南](docs/usage.md) · [开发文档](docs/development.md) · [验证记录](VERIFICATION.md) · [更新说明](docs/release-0.5.10.md) · [第三方许可](third-party/notices/)
+[使用指南](docs/usage.md) · [开发文档](docs/development.md) · [验证记录](VERIFICATION.md) · [更新说明](docs/release-0.5.11.md) · [第三方许可](third-party/notices/)
 
 界面布局与蓝白配色参考 [Motrix](https://github.com/agalwood/Motrix)，保留本项目的统一下载入口与多网盘工作区。
 
@@ -143,7 +143,7 @@ npm run tauri dev -- --no-watch
 
 <p align="center"><sub>sixunited · 作者 <a href="https://github.com/sclliang">sclliang</a></sub></p>
 
-[installer]: https://github.com/sclliang/CloudDownloader/releases/download/v0.5.10/CloudDownloader_0.5.10_x64-setup.exe
-[portable]: https://github.com/sclliang/CloudDownloader/releases/download/v0.5.10/CloudDownloader-0.5.10-win-x64.zip
-[checksums]: https://github.com/sclliang/CloudDownloader/releases/download/v0.5.10/SHA256SUMS-0.5.10.txt
+[installer]: https://github.com/sclliang/CloudDownloader/releases/download/v0.5.11/CloudDownloader_0.5.11_x64-setup.exe
+[portable]: https://github.com/sclliang/CloudDownloader/releases/download/v0.5.11/CloudDownloader-0.5.11-win-x64.zip
+[checksums]: https://github.com/sclliang/CloudDownloader/releases/download/v0.5.11/SHA256SUMS-0.5.11.txt
 [releases]: https://github.com/sclliang/CloudDownloader/releases

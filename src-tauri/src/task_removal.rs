@@ -101,6 +101,8 @@ fn output_files(task: &Task, directory: &Path) -> Result<Vec<std::path::PathBuf>
         Ok(vec![
             directory.join(&task.name),
             directory.join(format!("{}.aria2", task.name)),
+            directory.join(format!("{}.cdstate", task.name)),
+            directory.join(format!("{}.cdstate.tmp", task.name)),
         ])
     }
 }
@@ -170,6 +172,7 @@ mod tests {
                 own: None,
                 direct: None,
                 connections: 0,
+                requested_connections: None,
                 connection_retries: 0,
                 bt: None,
                 upload_speed: 0,

@@ -246,22 +246,13 @@ impl Rpc {
         task: &crate::Task,
         download: &crate::providers::Download,
     ) -> Result<String, String> {
-        let options = if task.connection_retries > 0
-            && matches!(
-                task.share.provider,
-                crate::Provider::Pan123 | crate::Provider::Quark
-            ) {
-            json!({"split":"1", "max-connection-per-server":"1"})
-        } else {
-            json!({})
-        };
         self.add_with_options(
             &download.url,
             &task.directory,
             &task.name,
             &download.headers,
             &download.user_agent,
-            options,
+            cloud_add_options(task),
         )
         .await
     }
@@ -333,6 +324,19 @@ impl Rpc {
     }
 }
 
+pub(crate) fn cloud_add_options(task: &crate::Task) -> Value {
+    if task.connection_retries > 0
+        && matches!(
+            task.share.provider,
+            crate::Provider::Pan123 | crate::Provider::Quark
+        )
+    {
+        json!({"split":"1", "max-connection-per-server":"1"})
+    } else {
+        json!({})
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,6 +357,38 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         panic!("aria2 did not become ready");
+    }
+
+    fn cloud_task(provider: &str, connections: Option<u8>, retries: u8) -> crate::Task {
+        serde_json::from_value(json!({
+            "id": "fixture",
+            "name": "fixture.bin",
+            "size": 1,
+            "completed": 0,
+            "speed": 0,
+            "status": "waiting",
+            "error": "",
+            "directory": "C:/fixture",
+            "createdAt": 1,
+            "gid": null,
+            "share": {"provider": provider, "id": "", "passcode": ""},
+            "file": {"id": "", "name": "fixture.bin", "size": 1, "isDir": false, "parentId": ""},
+            "connections": 0,
+            "requestedConnections": connections,
+            "connectionRetries": retries
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn cloud_retries_use_single_connection_for_supported_providers() {
+        let quark = cloud_add_options(&cloud_task("quark", Some(64), 1));
+        assert_eq!(quark["split"], "1");
+        assert_eq!(quark["max-connection-per-server"], "1");
+        let pan123 = cloud_add_options(&cloud_task("pan123", None, 1));
+        assert_eq!(pan123["split"], "1");
+        let fresh = cloud_add_options(&cloud_task("quark", None, 0));
+        assert_eq!(fresh, json!({}));
     }
 
     async fn status(rpc: &Rpc, gid: &str) -> Value {
