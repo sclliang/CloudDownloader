@@ -70,6 +70,20 @@ fn suggested_name(url: &url::Url, headers: &header::HeaderMap) -> String {
     safe_name(&percent_encoding::percent_decode_str(name).decode_utf8_lossy())
 }
 
+pub(super) fn check_browser_challenge(response: &reqwest::Response) -> Result<(), String> {
+    if response
+        .headers()
+        .get("cf-mitigated")
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"challenge"))
+    {
+        return Err(format!(
+            "下载站要求进行 Cloudflare 浏览器验证（HTTP {}），请在浏览器中打开原链接，完成验证后下载",
+            response.status().as_u16()
+        ));
+    }
+    Ok(())
+}
+
 pub async fn probe(input: &str) -> Result<Metadata, String> {
     let url = validate_url(input)?;
     let client = Client::builder()
@@ -99,6 +113,7 @@ pub async fn probe(input: &str) -> Result<Metadata, String> {
                 "无法连接下载服务器，请检查链接、网络或证书"
             }
         })?;
+    check_browser_challenge(&response)?;
     let headers = response.headers();
     let content_range = headers
         .get(header::CONTENT_RANGE)
