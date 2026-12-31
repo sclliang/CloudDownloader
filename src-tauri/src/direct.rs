@@ -5,6 +5,8 @@ use std::{path::Path, time::Duration};
 pub const USER_AGENT: &str = concat!("CloudDownloader/", env!("CARGO_PKG_VERSION"));
 
 pub struct Metadata {
+    // Redirect targets may expire. Only expose this URL in the inspection preview.
+    pub final_url: String,
     pub content_type: Option<String>,
     pub name: String,
     pub size: u64,
@@ -150,6 +152,7 @@ pub async fn probe(input: &str) -> Result<Metadata, String> {
             .map(String::from)
     };
     Ok(Metadata {
+        final_url: validate_url(response.url().as_str())?.to_string(),
         content_type: text_header(header::CONTENT_TYPE),
         name: suggested_name(response.url(), headers),
         size,
@@ -291,6 +294,7 @@ mod tests {
             last_modified: None,
         };
         let mut fresh = Metadata {
+            final_url: "https://example.test/temporary".into(),
             content_type: None,
             name: "a.bin".into(),
             size: 100,
@@ -364,6 +368,7 @@ mod tests {
             }
         });
         let ranged = probe(&format!("http://{address}/redirect")).await.unwrap();
+        assert_eq!(ranged.final_url, format!("http://{address}/file"));
         assert_eq!(ranged.name, "鸣潮.zip");
         assert_eq!(ranged.size, 99);
         assert!(ranged.range_supported);

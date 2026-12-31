@@ -156,6 +156,8 @@ pub async fn connect(
     };
     let mut session = crate::providers::Session {
         provider,
+        baidu_store: (provider == Provider::Baidu)
+            .then(|| app.state::<crate::AppState>().store.clone()),
         transport,
         device_id,
         #[cfg(test)]

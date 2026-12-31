@@ -176,6 +176,52 @@ fn metadata_download_link<'a>(data: &'a Value, expected: &DriveFile) -> Result<&
         .ok_or("百度未返回下载地址，请在官方窗口检查下载权限".into())
 }
 
+fn valid_id(id: &str) -> bool {
+    matches!(id.as_bytes().first(), Some(b'1'..=b'9')) && id.parse::<u64>().is_ok()
+}
+
+fn searchable_share(owner: &str, file: &ShareFile) -> bool {
+    let name = file.name.as_str();
+    valid_id(owner)
+        && valid_id(&file.id)
+        && !file.is_dir
+        && !matches!(name, "" | "." | ".." | "未命名文件")
+        && name.len() <= 256
+        && name == name.trim()
+        && !name.contains(['/', '\\', '*', '?'])
+        && !name.chars().any(char::is_control)
+}
+
+fn usable_share_md5(file: &ShareFile) -> bool {
+    let md5 = &file.token;
+    md5.len() == 32
+        && md5.bytes().all(|b| b.is_ascii_hexdigit())
+        && md5
+            .bytes()
+            .any(|b| !b.eq_ignore_ascii_case(&md5.as_bytes()[0]))
+        && (file.size == 0 || !md5.eq_ignore_ascii_case("d41d8cd98f00b204e9800998ecf8427e"))
+}
+
+fn saved_copy(owner: &str, file: &ShareFile, account: &str, saved: &DriveFile) -> bool {
+    if saved.is_dir
+        || saved.name != file.name
+        || saved.path.rsplit('/').next() != Some(file.name.as_str())
+        || saved.size != file.size
+        || !valid_id(account)
+        || !valid_id(&saved.id)
+    {
+        return false;
+    }
+    // File IDs are scoped to the owner. Copies in another account must have
+    // matching provider checksums, never just the same filename and size.
+    let md5 = &file.token;
+    let same_hash = md5.eq_ignore_ascii_case(&saved.md5);
+    if owner == account {
+        return file.id == saved.id && (md5.is_empty() || saved.md5.is_empty() || same_hash);
+    }
+    same_hash && usable_share_md5(file)
+}
+
 impl Session {
     pub async fn drive_find(&self, path: &str) -> Result<Option<DriveFile>, String> {
         remote_path(path)?;
@@ -320,6 +366,32 @@ impl Session {
             .await?;
         let link = metadata_download_link(&data, &source.file)?;
         self.baidu_download_descriptor(link.into()).await
+    }
+
+    pub(super) async fn baidu_saved_share_download(
+        &self,
+        owner: &str,
+        current: &str,
+        file: &ShareFile,
+    ) -> Result<Option<Download>, String> {
+        if !searchable_share(owner, file) || (current != owner && !usable_share_md5(file)) {
+            return Ok(None);
+        }
+        let listing = self.drive_list("/", 1, &file.name).await?;
+        let account_id = listing.account_id;
+        if !current.is_empty() && current != account_id {
+            return Err("百度账号已切换，请重新解析分享".into());
+        }
+        let Some(file) = listing
+            .files
+            .into_iter()
+            .find(|saved| saved_copy(owner, file, &account_id, saved))
+        else {
+            return Ok(None);
+        };
+        self.drive_download(&OwnSource { account_id, file })
+            .await
+            .map(Some)
     }
 
     pub async fn drive_mkdir(&self, identity: &Identity, path: &str) -> Result<DriveFile, String> {
@@ -649,6 +721,71 @@ mod tests {
         }
         for info in [json!([]), json!([row.clone(), row]), Value::Null] {
             assert!(metadata_download_link(&json!({"info":info}), &expected).is_err());
+        }
+    }
+
+    #[test]
+    fn saved_share_requires_a_specific_file_and_exact_identity() {
+        let mut saved = parse_file(&json!({
+            "fs_id":9007199254740993_u64, "path":"/folder/image.ffu", "size":24910810317_u64
+        }))
+        .unwrap();
+        let mut file = ShareFile {
+            id: saved.id.clone(),
+            name: saved.name.clone(),
+            size: saved.size,
+            parent_id: "/share".into(),
+            is_dir: false,
+            token: String::new(),
+        };
+        assert!(searchable_share("42", &file));
+        for invalid in ["", "0", "00", "+42", "abc", "18446744073709551616"] {
+            assert!(!searchable_share(invalid, &file));
+            file.id = invalid.into();
+            assert!(!searchable_share("42", &file));
+            file.id.clone_from(&saved.id);
+        }
+        for name in ["", " ", " image.ffu", "..", "*.ffu", "a?", "a/b", "a\nb"] {
+            file.name = name.into();
+            assert!(!searchable_share("42", &file));
+        }
+        file.name.clone_from(&saved.name);
+        file.is_dir = true;
+        assert!(!searchable_share("42", &file));
+        file.is_dir = false;
+        assert!(saved_copy("42", &file, "42", &saved));
+        assert!(!saved_copy("43", &file, "42", &saved));
+        saved.id = "9007199254740992".into();
+        file.token = "0123456789abcdef0123456789abcdef".into();
+        saved.md5 = file.token.to_uppercase();
+        assert!(!saved_copy("42", &file, "42", &saved));
+        assert!(saved_copy("43", &file, "42", &saved));
+        let matches_copy = |candidate: &DriveFile| saved_copy("43", &file, "42", candidate);
+        let mut different = saved.clone();
+        different.size += 1;
+        assert!(!matches_copy(&different));
+        different = saved.clone();
+        different.name = "other.ffu".into();
+        assert!(!matches_copy(&different));
+        different = saved.clone();
+        different.path = "/folder/other.ffu".into();
+        assert!(!matches_copy(&different));
+        different = saved.clone();
+        different.is_dir = true;
+        assert!(!matches_copy(&different));
+        different = saved.clone();
+        different.md5 = "9123456789abcdef0123456789abcdef".into();
+        assert!(!matches_copy(&different));
+        for invalid in [
+            "abc",
+            "00000000000000000000000000000000",
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+            "d41d8cd98f00b204e9800998ecf8427e",
+            "0123456789abcdef0123456789abcdeg",
+        ] {
+            file.token = invalid.into();
+            saved.md5 = invalid.into();
+            assert!(!saved_copy("43", &file, "42", &saved));
         }
     }
 }

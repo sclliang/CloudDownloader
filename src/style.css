@@ -611,10 +611,14 @@ button.directory:hover {
 .selection-footer {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  gap: 9px;
+  flex-wrap: wrap;
   padding: 12px 0;
   color: var(--muted);
   font-size: 12px;
+}
+.selection-footer > span {
+  margin-right: auto;
 }
 .selection-footer b {
   color: var(--accent);
@@ -796,7 +800,8 @@ button.directory:hover {
 }
 .task-workspace > .task-list {
   flex: 1;
-  min-height: 110px;
+  min-height: 84px;
+  container-type: size;
   overflow: auto;
   border-inline: 0;
   border-radius: 0;
@@ -1083,6 +1088,20 @@ button.directory:hover {
   display: flex;
   align-items: center;
   gap: 5px;
+}
+@container (max-height: 239px) {
+  .empty-state {
+    min-height: 0;
+    padding: 8px 12px;
+  }
+  .empty-state h3 {
+    margin: 0 0 4px;
+    font-size: 13px;
+  }
+  .empty-illustration,
+  .empty-steps {
+    display: none;
+  }
 }
 .bottom-note,
 .privacy-note {

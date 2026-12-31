@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWebview, type DragDropEvent } from "@tauri-apps/api/webview";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import BaiduLinks from "./BaiduLinks.vue";
 import {
   ArrowDownToLine,
   ArrowUpFromLine,
@@ -74,6 +75,12 @@ const canDrop = computed(
 const selectedFiles = computed(
   () => listing.value?.files.filter((f) => selected.value.includes(f.id)) || [],
 );
+const linkSource = computed(() => {
+  const [file] = selectedFiles.value;
+  if (!listing.value || selectedFiles.value.length !== 1 || !file || file.isDir)
+    return null;
+  return { kind: "drive" as const, accountId: listing.value.accountId, file };
+});
 const crumbs = computed(() => {
   const segments = path.value.split("/").filter(Boolean);
   return [
@@ -452,8 +459,10 @@ onUnmounted(() => {
           <option v-for="n in [16, 32, 64]" :key="n" :value="n">
             {{ n }} 路
           </option>
-        </select></label
-      ><button
+        </select>
+      </label>
+      <BaiduLinks :source="linkSource" :disabled="busy || actionBusy" />
+      <button
         class="secondary"
         :disabled="!selected.length || busy || actionBusy"
         @click="prepareShare"

@@ -61,6 +61,8 @@ cargo run --manifest-path src-tauri/Cargo.toml -- --verify-baidu-upload-throughp
 - `src-tauri/src/native_download.rs`：百度网盘独立分段下载器，支持 16/32/64 路连接、429 限流降级和 `.cdstate` 续传。
 - `src-tauri/src/network.rs`：网盘只读请求的连接重试与证书错误处理。
 - `src/DownloadBox.vue`：统一下载输入、文件预览与 BT 参数界面。
+- `src/linkPreview.ts`、`src/DirectLink.vue`、`src-tauri/src/share_links.rs`：首页直链预览。`inspect_download` 和 `parse_link` 通过每次解析独立的 `onLink` 通道逐个返回分享文件的结果。文件和分享令牌仅由后端持有。切换目录、修改输入或停止获取时按通道 ID 取消旧请求。
+- `src-tauri/src/bt/web_seed.rs`：根据种子的 `url-list` 或本次磁力的 `ws` 解析 HTTP(S) 文件地址，不将预览地址写入任务清单。
 - `src-tauri/src/bt.rs`、`download_commands.rs`：链接分类、种子校验、磁力元数据和 BT 任务。
 - `src-tauri/src/engine_bt_tests.rs`：真实本地 Tracker／aria2 节点、选择下载及重启续传测试。
 - `src-tauri/src/direct.rs`、`direct_commands.rs`：普通链接检测、文件名与续传保护、创建下载任务。

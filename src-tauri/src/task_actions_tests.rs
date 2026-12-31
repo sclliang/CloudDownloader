@@ -166,7 +166,7 @@ async fn batches_control_only_recorded_tasks_and_report_individual_outcomes() {
     .unwrap();
     let rpc = engine.rpc.clone();
     let state = AppState {
-        store: store.into(),
+        store: std::sync::Arc::new(store.into()),
         engine: Some(engine).into(),
         engine_error: Default::default(),
         accounts: Default::default(),
@@ -176,6 +176,7 @@ async fn batches_control_only_recorded_tasks_and_report_individual_outcomes() {
         session_cache_error: Default::default(),
         exiting: Default::default(),
         bt_jobs: Default::default(),
+        link_preview: Default::default(),
     };
     timeout(Duration::from_secs(5), async {
         while rpc.call("aria2.getVersion", vec![]).await.is_err() {

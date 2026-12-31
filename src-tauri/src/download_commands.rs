@@ -1,4 +1,4 @@
-use crate::{bt, direct, model::*, providers, rpc, session, start_task, trusted, AppState};
+use crate::{bt, direct, model::*, providers, rpc, share_links, start_task, trusted, AppState};
 use serde::Serialize;
 use serde_json::json;
 use std::{
@@ -12,6 +12,7 @@ pub struct MetadataJob {
     gid: String,
     directory: PathBuf,
     hash: String,
+    web_seeds: Vec<String>,
     started: Instant,
 }
 pub type Jobs = tokio::sync::Mutex<HashMap<String, MetadataJob>>;
@@ -24,6 +25,8 @@ pub enum Inspection {
     },
     Direct {
         url: String,
+        #[serde(rename = "directUrl")]
+        direct_url: String,
         name: String,
         size: u64,
         #[serde(rename = "rangeSupported")]
@@ -31,6 +34,8 @@ pub enum Inspection {
     },
     Bt {
         torrent: bt::Torrent,
+        #[serde(rename = "torrentUrl", skip_serializing_if = "Option::is_none")]
+        torrent_url: Option<String>,
     },
     BtPending {
         id: String,
@@ -99,7 +104,7 @@ pub fn cloud_route(input: &str) -> bool {
                 || providers::parse_share(input, "").is_ok()))
 }
 
-async fn fetch_torrent(input: &str) -> Result<Vec<u8>, String> {
+async fn inspect_remote_torrent(base: &Path, input: &str) -> Result<Inspection, String> {
     let url = direct::validate_url(input)?;
     let client = reqwest::Client::builder()
         .user_agent(direct::USER_AGENT)
@@ -133,7 +138,11 @@ async fn fetch_torrent(input: &str) -> Result<Vec<u8>, String> {
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok(bytes)
+    let torrent_url = direct::validate_url(response.url().as_str())?.to_string();
+    Ok(Inspection::Bt {
+        torrent: bt::cache(base, &bytes)?,
+        torrent_url: Some(torrent_url),
+    })
 }
 
 #[tauri::command]
@@ -144,6 +153,7 @@ pub async fn inspect_download(
     text: String,
     code: String,
     local_file: Option<String>,
+    on_link: tauri::ipc::Channel<share_links::Update>,
 ) -> Result<Inspection, String> {
     trusted(&window)?;
     let base = app.path().app_data_dir().map_err(|_| "无法定位种子缓存")?;
@@ -158,6 +168,7 @@ pub async fn inspect_download(
         }
         return Ok(Inspection::Bt {
             torrent: bt::cache(&base, &bt::read(path)?)?,
+            torrent_url: None,
         });
     }
     let link = candidate(&text)?;
@@ -166,8 +177,12 @@ pub async fn inspect_download(
         .is_some_and(|s| s.eq_ignore_ascii_case("magnet:"))
     {
         let (hash, magnet) = bt::magnet(&link)?;
-        if let Ok((torrent, _)) = bt::load(&base, &hash) {
-            return Ok(Inspection::Bt { torrent });
+        let web_seeds = bt::magnet_seeds(&link);
+        if let Ok(torrent) = bt::magnet_torrent(&base, &hash, &web_seeds, None) {
+            return Ok(Inspection::Bt {
+                torrent,
+                torrent_url: None,
+            });
         }
         let mut jobs = state.bt_jobs.lock().await;
         if jobs.len() >= 3 {
@@ -190,6 +205,7 @@ pub async fn inspect_download(
                 gid,
                 directory,
                 hash,
+                web_seeds,
                 started: Instant::now(),
             },
         );
@@ -200,10 +216,7 @@ pub async fn inspect_download(
     }
     if cloud_route(&link) {
         let share = providers::parse_share(&text, &code)?;
-        let listing = session::connect(&app, share.provider)
-            .await?
-            .list(&share, "0")
-            .await?;
+        let listing = share_links::list(&app, &share, "0", on_link).await?;
         return Ok(Inspection::Share { listing });
     }
     let url = direct::validate_url(&link)?.to_string();
@@ -212,9 +225,7 @@ pub async fn inspect_download(
 
 async fn inspect_http(base: &Path, url: &str) -> Result<Inspection, String> {
     if url::Url::parse(url).is_ok_and(|v| v.path().to_ascii_lowercase().ends_with(".torrent")) {
-        return Ok(Inspection::Bt {
-            torrent: bt::cache(base, &fetch_torrent(url).await?)?,
-        });
+        return inspect_remote_torrent(base, url).await;
     }
     let metadata = direct::probe(url).await?;
     if metadata.name.to_ascii_lowercase().ends_with(".torrent")
@@ -226,12 +237,11 @@ async fn inspect_http(base: &Path, url: &str) -> Result<Inspection, String> {
                 .eq_ignore_ascii_case("application/x-bittorrent")
         })
     {
-        return Ok(Inspection::Bt {
-            torrent: bt::cache(base, &fetch_torrent(url).await?)?,
-        });
+        return inspect_remote_torrent(base, url).await;
     }
     Ok(Inspection::Direct {
         url: url.to_string(),
+        direct_url: metadata.final_url,
         name: metadata.name,
         size: metadata.size,
         range_supported: metadata.range_supported,
@@ -298,15 +308,15 @@ pub async fn poll_bt_inspection(
     if status["status"] == "complete" && path.is_file() {
         let result = (|| {
             let data = bt::read(&path)?;
-            if bt::parse(&data)?.info_hash != job.hash {
-                return Err("磁力链接返回的种子哈希不一致".into());
-            }
             let base = app.path().app_data_dir().map_err(|_| "无法定位种子缓存")?;
-            bt::cache(&base, &data)
+            bt::magnet_torrent(&base, &job.hash, &job.web_seeds, Some(&data))
         })();
         clean(job, &rpc).await?;
         jobs.remove(&id);
-        return result.map(|torrent| Inspection::Bt { torrent });
+        return result.map(|torrent| Inspection::Bt {
+            torrent,
+            torrent_url: None,
+        });
     }
     if matches!(status["status"].as_str(), Some("error" | "removed"))
         || job.started.elapsed() > Duration::from_secs(175)
@@ -496,8 +506,16 @@ mod tests {
                     let request = String::from_utf8_lossy(&input[..n]).to_lowercase();
                     assert!(!request.contains("cookie:") && !request.contains("authorization:"));
                     let huge = request.starts_with("get /huge.torrent ");
-                    let ordinary = request.starts_with("get /file.zip ");
+                    let ordinary = request.starts_with("get /file.zip");
                     let range = request.contains("range: bytes=0-0");
+                    if request.starts_with("get /redirect ") {
+                        socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: /file.zip?key=A%2Fb#part\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                        return;
+                    }
+                    if !range && request.starts_with("get /download?id=1 ") {
+                        socket.write_all(b"HTTP/1.1 302 Found\r\nLocation: /seed.torrent\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                        return;
+                    }
                     if request.starts_with("get /challenge") {
                         let status = if request.starts_with("get /challenge-ok.zip ") {
                             "200 OK"
@@ -543,12 +561,42 @@ mod tests {
             uuid::Uuid::new_v4()
         ));
         for route in ["seed.torrent", "download?id=1"] {
-            assert!(matches!(
-                inspect_http(&base, &format!("http://{address}/{route}"))
-                    .await
-                    .unwrap(),
-                Inspection::Bt { .. }
-            ));
+            let preview = inspect_http(&base, &format!("http://{address}/{route}"))
+                .await
+                .unwrap();
+            let fields = serde_json::to_value(&preview).unwrap();
+            assert_eq!(fields["kind"], "bt");
+            assert_eq!(
+                fields["torrentUrl"],
+                format!("http://{address}/seed.torrent")
+            );
+            assert!(fields.get("directUrl").is_none());
+            let Inspection::Bt { torrent, .. } = preview else {
+                unreachable!()
+            };
+            let local = Inspection::Bt {
+                torrent,
+                torrent_url: None,
+            };
+            assert!(serde_json::to_value(local)
+                .unwrap()
+                .get("torrentUrl")
+                .is_none());
+        }
+        for route in ["file.zip", "redirect"] {
+            let url = format!("http://{address}/{route}");
+            let preview = inspect_http(&base, &url).await.unwrap();
+            let fields = serde_json::to_value(preview).unwrap();
+            assert_eq!(fields["kind"], "direct");
+            assert_eq!(fields["url"], url);
+            let target = if route == "redirect" {
+                "file.zip?key=A%2Fb"
+            } else {
+                route
+            };
+            assert_eq!(fields["directUrl"], format!("http://{address}/{target}"));
+            assert_eq!(fields["size"], 7);
+            assert_eq!(fields["rangeSupported"], true);
         }
         for (route, status) in [
             ("challenge.zip", 403),
@@ -560,16 +608,6 @@ mod tests {
                 .unwrap_err();
             assert!(err.contains("浏览器验证") && err.contains(&format!("HTTP {status}")));
         }
-        assert!(matches!(
-            inspect_http(&base, &format!("http://{address}/file.zip"))
-                .await
-                .unwrap(),
-            Inspection::Direct {
-                range_supported: true,
-                size: 7,
-                ..
-            }
-        ));
         assert!(
             inspect_http(&base, &format!("http://{address}/huge.torrent"))
                 .await

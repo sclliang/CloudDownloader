@@ -9,6 +9,8 @@ use std::{
 pub const MAX_TORRENT: usize = 4 * 1024 * 1024;
 const MARKER: &str = ".clouddownloader-owner";
 
+mod web_seed;
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Torrent {
@@ -16,6 +18,8 @@ pub struct Torrent {
     pub piece_length: u64,
     pub name: String,
     pub files: Vec<BtFile>,
+    // Keep optional Web Seed addresses out of BtFile, which is saved in task records.
+    direct_urls: web_seed::Preview,
 }
 
 #[derive(Debug)]
@@ -170,6 +174,10 @@ pub fn component(text: &str) -> Result<(), String> {
 }
 
 pub fn parse(data: &[u8]) -> Result<Torrent, String> {
+    parse_with_seeds(data, None)
+}
+
+fn parse_with_seeds(data: &[u8], magnet_seeds: Option<&[String]>) -> Result<Torrent, String> {
     if data.is_empty() || data.len() > MAX_TORRENT {
         return Err("种子文件应小于 4 MiB 且不能为空".into());
     }
@@ -256,6 +264,7 @@ pub fn parse(data: &[u8]) -> Result<Torrent, String> {
         info_hash: format!("{:x}", Sha1::digest(&data[info.start..info.end])),
         piece_length: piece,
         name,
+        direct_urls: web_seed::preview(&root, info, magnet_seeds),
         files,
     })
 }
@@ -374,7 +383,12 @@ pub fn cache_path(base: &Path, hash: &str) -> Result<PathBuf, String> {
 }
 pub fn cache(base: &Path, data: &[u8]) -> Result<Torrent, String> {
     let torrent = parse(data)?;
-    let path = cache_path(base, &torrent.info_hash)?;
+    save_cache(base, &torrent.info_hash, data)?;
+    Ok(torrent)
+}
+
+fn save_cache(base: &Path, hash: &str, data: &[u8]) -> Result<(), String> {
+    let path = cache_path(base, hash)?;
     fs::create_dir_all(path.parent().unwrap()).map_err(|_| "无法创建种子缓存目录")?;
     // Atomic replacement keeps a crash from corrupting cached metadata.
     let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
@@ -383,8 +397,44 @@ pub fn cache(base: &Path, data: &[u8]) -> Result<Torrent, String> {
         let _ = fs::remove_file(&tmp);
         return Err(format!("无法更新种子缓存：{e}"));
     }
+    Ok(())
+}
+
+// Web Seeds belong to the original magnet only. Do not forward them to aria2,
+// copy them into cached metadata, or reuse private mirrors from a prior import.
+pub fn magnet_seeds(input: &str) -> Vec<String> {
+    let Ok(url) = url::Url::parse(input) else {
+        return Vec::new();
+    };
+    url.query_pairs()
+        .filter(|(key, value)| key == "ws" && !value.contains(char::REPLACEMENT_CHARACTER))
+        .map(|(_, value)| value.into_owned())
+        .collect()
+}
+
+pub fn magnet_torrent(
+    base: &Path,
+    hash: &str,
+    seeds: &[String],
+    incoming: Option<&[u8]>,
+) -> Result<Torrent, String> {
+    let cached;
+    let data = if let Some(bytes) = incoming {
+        bytes
+    } else {
+        cached = read(&cache_path(base, hash)?)?;
+        &cached
+    };
+    let torrent = parse_with_seeds(data, Some(seeds))?;
+    if torrent.info_hash != hash {
+        return Err("磁力链接返回的种子哈希不一致".into());
+    }
+    if incoming.is_some() {
+        save_cache(base, hash, data)?;
+    }
     Ok(torrent)
 }
+
 pub fn load(base: &Path, hash: &str) -> Result<(Torrent, Vec<u8>), String> {
     let path = cache_path(base, hash)?;
     let data = read(&path)?;

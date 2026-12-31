@@ -705,6 +705,7 @@ onUnmounted(() => {
           :baidu-connections="state.baiduDownloadConnections"
           @update-baidu-connections="setBaiduConnections"
           @login="login"
+          @notice="notice"
           @created="downloadsCreated"
           @directory="chooseDirectory"
           @folder="folder()"

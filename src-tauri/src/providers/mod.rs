@@ -1,5 +1,8 @@
 mod baidu;
+mod baidu_copies;
 pub mod baidu_drive;
+mod baidu_transfer;
+pub(crate) use baidu_copies::BAIDU_COPY_REQUIRED;
 mod c139;
 pub mod cloud;
 mod crypto;
@@ -18,6 +21,7 @@ use serde_json::Value;
 #[derive(Clone)]
 pub struct Session {
     pub provider: Provider,
+    pub baidu_store: Option<std::sync::Arc<std::sync::Mutex<crate::store::Store>>>,
     pub transport: Quark,
     pub authorization: String,
     pub device_id: String,
@@ -98,10 +102,7 @@ impl Session {
         }
         let url = match self.provider {
             Provider::Quark => self.transport.download(share, file, token).await?,
-            Provider::Baidu => {
-                let link = self.baidu_download(share, file, token).await?;
-                return self.baidu_download_descriptor(link).await;
-            }
+            Provider::Baidu => return self.baidu_download(share, file, token).await,
             Provider::Pan123 => self.pan123_download(file, Some(share)).await?,
             Provider::C139 => self.c139_share_download(share, file).await?,
             Provider::Pan115 => unreachable!(),
@@ -425,6 +426,7 @@ mod tests {
         let share = parse_share(&input, "").unwrap();
         let session = Session {
             provider: share.provider,
+            baidu_store: None,
             transport: Quark::new().unwrap(),
             authorization: String::new(),
             device_id: String::new(),

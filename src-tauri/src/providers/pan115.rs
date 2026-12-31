@@ -300,6 +300,7 @@ mod tests {
             .add_cookie_str("tracking=exclude; Path=/", &origin);
         let session = Session {
             provider: crate::model::Provider::Pan115,
+            baidu_store: None,
             transport,
             authorization: String::new(),
             device_id: String::new(),

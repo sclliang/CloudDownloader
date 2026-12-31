@@ -1,3 +1,4 @@
+mod baidu_links;
 mod bt;
 mod cloud_commands;
 mod direct;
@@ -6,6 +7,8 @@ mod download_commands;
 mod download_errors;
 mod drive_commands;
 mod engine;
+#[cfg(windows)]
+mod idm;
 mod migration;
 mod model;
 mod native_download;
@@ -14,6 +17,7 @@ mod pan115_session;
 mod providers;
 mod quark;
 mod session;
+mod share_links;
 mod store;
 mod task_actions;
 mod task_removal;
@@ -38,7 +42,7 @@ use std::{
 use tauri::{Emitter, Manager, State, WebviewWindow};
 
 struct AppState {
-    store: Mutex<store::Store>,
+    store: std::sync::Arc<Mutex<store::Store>>,
     engine: Mutex<Option<Engine>>,
     engine_error: Mutex<String>,
     accounts: Mutex<Vec<Account>>,
@@ -48,6 +52,7 @@ struct AppState {
     session_cache_error: Mutex<String>,
     exiting: AtomicBool,
     bt_jobs: download_commands::Jobs,
+    link_preview: share_links::Preview,
 }
 
 fn trusted(window: &WebviewWindow) -> Result<(), String> {
@@ -131,13 +136,11 @@ async fn parse_link(
     text: String,
     code: String,
     parent_id: Option<String>,
+    on_link: tauri::ipc::Channel<share_links::Update>,
 ) -> Result<ShareListing, String> {
     trusted(&window)?;
     let share = providers::parse_share(&text, &code)?;
-    session::connect(&app, share.provider)
-        .await?
-        .list(&share, parent_id.as_deref().unwrap_or("0"))
-        .await
+    share_links::list(&app, &share, parent_id.as_deref().unwrap_or("0"), on_link).await
 }
 
 #[tauri::command]
@@ -201,6 +204,7 @@ fn set_baidu_download_connections(
 
 enum PreparedSource {
     Direct(direct::Metadata),
+    Resolved(providers::Download),
     Share {
         session: providers::Session,
         token: String,
@@ -277,6 +281,7 @@ async fn start_task(
                 .map(Some);
         }
         let download = match prepared {
+            Some(PreparedSource::Resolved(download)) => download,
             Some(PreparedSource::Share { session, token }) => {
                 session.download(&task.share, &task.file, &token).await?
             }
@@ -356,6 +361,40 @@ async fn start_task(
     Ok(task)
 }
 
+fn reusable_baidu_share_task(
+    task: &Task,
+    share: &ShareLink,
+    file: &ShareFile,
+    dir: &std::path::Path,
+) -> bool {
+    if task.status != "error"
+        || task.completed != 0
+        || task.gid.is_some()
+        || task.own.is_some()
+        || task.direct.is_some()
+        || task.bt.is_some()
+        || task.share.provider != Provider::Baidu
+        || task.share.id != share.id
+        || task.file.is_dir
+        || task.file.id != file.id
+        || task.file.name != file.name
+        || task.file.size != file.size
+        || task.size != file.size
+        || task.directory != dir.to_string_lossy()
+        || safe_name(&task.name) != task.name
+    {
+        return false;
+    }
+    // Zero reported progress does not rule out a preallocated file or a checkpoint.
+    ["", ".cdstate", ".cdstate.tmp", ".aria2"]
+        .iter()
+        .all(|suffix| {
+            dir.join(format!("{}{suffix}", task.name))
+                .symlink_metadata()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+}
+
 #[tauri::command]
 async fn enqueue(
     window: WebviewWindow,
@@ -431,6 +470,7 @@ async fn enqueue(
     }
     let mut created = Vec::new();
     let mut existing = state.store.lock().unwrap().tasks()?;
+    let single_baidu = share.provider == Provider::Baidu && files.len() == 1;
     for (file, dir, token) in files {
         if existing.iter().any(|t| {
             t.share.provider == share.provider
@@ -441,26 +481,33 @@ async fn enqueue(
         }) {
             continue;
         }
-        let base_name = safe_name(&file.name);
-        let mut name = base_name.clone();
-        let mut number = 1;
-        while dir.join(&name).exists()
-            || existing.iter().any(|t| {
-                t.directory.eq_ignore_ascii_case(&dir.to_string_lossy())
-                    && t.name.eq_ignore_ascii_case(&name)
-            })
-        {
-            let p = PathBuf::from(&base_name);
-            let stem = p.file_stem().unwrap_or_default().to_string_lossy();
-            let ext = p
-                .extension()
-                .map(|v| format!(".{}", v.to_string_lossy()))
-                .unwrap_or_default();
-            name = format!("{stem} ({number}){ext}");
-            number += 1;
-        }
+        let (source, retry) = if single_baidu {
+            // Resolve before start_batch persists anything, including a folder's only file.
+            let download = session.download(&share, &file, &token).await?;
+            let retry = existing.iter().find(|task| {
+                reusable_baidu_share_task(task, &share, &file, &dir)
+                    && !state.downloads.is_running(&task.id)
+            });
+            (PreparedSource::Resolved(download), retry)
+        } else {
+            (
+                PreparedSource::Share {
+                    session: session.clone(),
+                    token,
+                },
+                None,
+            )
+        };
+        let (id, name, created_at) = match retry {
+            Some(old) => (old.id.clone(), old.name.clone(), old.created_at),
+            None => (
+                uuid::Uuid::new_v4().to_string(),
+                direct::available_name(&dir, &file.name, &existing),
+                now(),
+            ),
+        };
         let task = Task {
-            id: uuid::Uuid::new_v4().to_string(),
+            id,
             name,
             size: file.size,
             completed: 0,
@@ -468,7 +515,7 @@ async fn enqueue(
             status: "resolving".into(),
             error: String::new(),
             directory: dir.to_string_lossy().into(),
-            created_at: now(),
+            created_at,
             gid: None,
             share: share.clone(),
             file,
@@ -490,13 +537,7 @@ async fn enqueue(
             upload_speed: 0,
         };
         existing.push(task.clone());
-        created.push((
-            task,
-            PreparedSource::Share {
-                session: session.clone(),
-                token,
-            },
-        ));
+        created.push((task, source));
     }
     if created.is_empty() {
         return Err("所选文件已在下载列表中，或文件夹为空".into());
@@ -716,7 +757,7 @@ pub fn run() {
                 Err(e) => (None, e),
             };
             app.manage(AppState {
-                store: Mutex::new(store),
+                store: std::sync::Arc::new(Mutex::new(store)),
                 engine: Mutex::new(engine),
                 engine_error: Mutex::new(engine_error),
                 accounts: Mutex::new(
@@ -734,6 +775,7 @@ pub fn run() {
                 session_cache_error: Mutex::new(String::new()),
                 exiting: AtomicBool::new(false),
                 bt_jobs: Default::default(),
+                link_preview: Default::default(),
             });
             if let Some(main) = app.get_webview_window("main") {
                 let handle = app.handle().clone();
@@ -767,6 +809,8 @@ pub fn run() {
             open_login,
             refresh_account,
             parse_link,
+            share_links::cancel_link_preview,
+            share_links::refresh_share_link,
             snapshot,
             set_directory,
             set_baidu_download_connections,
@@ -784,6 +828,10 @@ pub fn run() {
             cloud_commands::cloud_list,
             cloud_commands::cloud_enqueue,
             drive_commands::drive_enqueue,
+            baidu_links::open_baidu_share,
+            baidu_links::baidu_transfer_link,
+            baidu_links::baidu_direct_link,
+            baidu_links::baidu_send_to_idm,
             drive_commands::drive_mkdir,
             drive_commands::drive_share,
             drive_commands::drive_cancel_share,
@@ -816,4 +864,54 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod share_enqueue_tests {
+    use super::*;
+
+    #[test]
+    fn only_reuse_an_untouched_failed_baidu_share_task() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir).unwrap();
+        let original: Task = serde_json::from_value(json!({
+            "id": "old", "name": "image (1).iso", "size": 1024, "completed": 0,
+            "speed": 0, "status": "error", "error": "no link", "directory": dir,
+            "createdAt": 1, "gid": null,
+            "share": {"provider": "baidu", "id": "1share", "passcode": ""},
+            "file": {"id": "123", "name": "image.iso", "size": 1024,
+                     "isDir": false, "parentId": "/folder"}
+        }))
+        .unwrap();
+        let reusable =
+            |task: &Task| reusable_baidu_share_task(task, &original.share, &original.file, &dir);
+        assert!(reusable(&original));
+        let changes: [fn(&mut Task); 10] = [
+            |t| t.completed = 1,
+            |t| t.status = "paused".into(),
+            |t| t.gid = Some("pending".into()),
+            |t| t.directory.push('x'),
+            |t| t.share.provider = Provider::Quark,
+            |t| t.share.id.push('x'),
+            |t| t.file.id.push('x'),
+            |t| t.file.name.push('x'),
+            |t| t.file.size += 1,
+            |t| t.size += 1,
+        ];
+        for change in changes {
+            let mut changed = original.clone();
+            change(&mut changed);
+            assert!(!reusable(&changed));
+        }
+        for suffix in ["", ".cdstate", ".cdstate.tmp", ".aria2"] {
+            let path = dir.join(format!("{}{suffix}", original.name));
+            std::fs::write(&path, []).unwrap();
+            assert!(
+                !reusable(&original),
+                "existing output or checkpoint {suffix}"
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
 }

@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "clouddownloader"
-version = "0.5.11"
+version = "0.5.14"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -573,6 +573,7 @@ dependencies = [
  "uuid",
  "webview2-com",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

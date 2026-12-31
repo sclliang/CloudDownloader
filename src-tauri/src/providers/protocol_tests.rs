@@ -243,6 +243,7 @@ fn download_wrappers_and_provider_credential_boundaries() {
         );
         let session = Session {
             provider,
+            baidu_store: None,
             transport,
             authorization: "fixture-bearer".into(),
             device_id: String::new(),
@@ -782,6 +783,7 @@ async fn fixture(
     (
         Session {
             provider,
+            baidu_store: None,
             transport,
             authorization,
             device_id: "00000000-0000-4000-8000-000000000001".into(),
@@ -789,6 +791,423 @@ async fn fixture(
         },
         server,
     )
+}
+
+#[tokio::test]
+async fn baidu_link_drive_rechecks_identity_and_uses_verified_path() {
+    use crate::baidu_links::BaiduSource;
+    let selected = json!({
+        "kind":"drive", "accountId":"42",
+        "file":{"id":"35","name":"unverified.exe","path":"/目录/示例.zip",
+                "isDir":false,"modified":0,"size":100,"md5":"abc"}
+    });
+    let cdn = "https://nd7.baidupcs.com/file?temporary=1";
+    let (session, server) = fixture(Provider::Baidu, vec![
+        json!({"errno":0,"result":{"uk":42,"bdstoken":"fixture","loginstate":1}}),
+        json!({"errno":0,"info":[{"fs_id":35,"path":"/目录/示例.zip","size":100,"md5":"abc","dlink":cdn}]}),
+        json!({"errno":0,"result":{"uk":43,"bdstoken":"fixture","loginstate":1}}),
+    ]).await;
+    let source = || serde_json::from_value::<BaiduSource>(selected.clone()).unwrap();
+    let (name, link) = source().resolve(&session).await.unwrap();
+    assert_eq!(name, "示例.zip");
+    assert_eq!(link.url, cdn);
+    assert!(source()
+        .resolve(&session)
+        .await
+        .err()
+        .unwrap()
+        .contains("账号已切换"));
+    let requests = server.await.unwrap();
+    assert!(requests[1].target.starts_with("/api/filemetas?"));
+    assert!(requests[1].target.contains("dlink=1"));
+}
+
+#[tokio::test]
+async fn baidu_link_share_reloads_the_folder_and_rejects_stale_selection() {
+    use crate::baidu_links::BaiduSource;
+    let selected = json!({
+        "kind":"share","share":{"provider":"baidu","id":"1example","passcode":"pass"},
+        "file":{"id":"35","name":"unverified.exe","size":101,"isDir":false,"parentId":"/folder"}
+    });
+    let source = || serde_json::from_value::<BaiduSource>(selected.clone()).unwrap();
+    let listing = |size| {
+        json!({"errno":0,"uk":42,"share_id":123,
+        "list":[{"fs_id":35,"server_filename":"real.zip","size":size,"isdir":0}]})
+    };
+    let cdn = "https://nd7.baidupcs.com/file?temporary=2";
+    let (session, server) = fixture(
+        Provider::Baidu,
+        vec![
+            json!({"errno":0}),
+            listing(101),
+            json!({"errno":0,"result":{"bdstoken":"fixture"}}),
+            json!({"errno":0,"data":{"sign":"fixture","timestamp":12345}}),
+            json!({"errno":0,"list":[{"dlink":cdn}]}),
+            json!({"errno":0}),
+            listing(102),
+        ],
+    )
+    .await;
+    let (name, link) = source().resolve(&session).await.unwrap();
+    assert_eq!(name, "real.zip");
+    assert_eq!(link.url, cdn);
+    assert!(source()
+        .resolve(&session)
+        .await
+        .err()
+        .unwrap()
+        .contains("文件已变化"));
+    let requests = server.await.unwrap();
+    assert!(requests[0].target.starts_with("/share/verify?"));
+    assert!(requests[1].target.contains("dir=%2Ffolder"));
+    assert!(requests[4].target.starts_with("/api/sharedownload?"));
+    assert!(requests[4].body.contains("fid_list=%5B35%5D"));
+    assert!(requests[4].body.contains("primaryid=123"));
+}
+
+#[tokio::test]
+async fn baidu_missing_share_link_uses_verified_saved_copy_without_transfer() {
+    let share = parse_share("https://pan.baidu.com/s/1example", "").unwrap();
+    let identity = json!({"errno":0,"result":{"uk":42,"bdstoken":"fixture","loginstate":1}});
+    let md5 = "0123456789abcdef0123456789abcdef";
+    let size = 24_910_810_317_u64;
+    let saved = json!({"fs_id":44,"path":"/saved/image.ffu","size":size,"md5":md5});
+    let cdn = "https://nd7.baidupcs.com/file/large";
+    let mut meta = saved.clone();
+    meta["dlink"] = json!(cdn);
+    let (session, server) = fixture(
+        Provider::Baidu,
+        vec![
+            json!({"errno":0,"uk":41,"share_id":"123","list":[
+                {"fs_id":9007199254740993_u64,"server_filename":"image.ffu","size":size,"md5":md5},
+                {"fs_id":35,"server_filename":"CRC.txt","size":298}
+            ]}),
+            identity.clone(),
+            json!({"errno":0,"data":{"sign":"fixture","timestamp":12345}}),
+            json!({"errno":0,"list":"opaque-response"}),
+            identity.clone(),
+            json!({"errno":0,"list":[
+                {"fs_id":43,"path":"/unrelated/image.ffu","size":size,"md5":"different"},
+                saved
+            ]}),
+            identity.clone(),
+            json!({"errno":0,"info":[meta]}),
+            identity,
+            json!({"errno":0,"data":{"sign":"fixture","timestamp":12345}}),
+            json!({"errno":0,"list":[{"fs_id":"35","dlink":"https://nd7.baidupcs.com/file/crc"}]}),
+        ],
+    )
+    .await;
+    let listing = session.list(&share, "/folder").await.unwrap();
+    assert!(!serde_json::to_string(&listing).unwrap().contains(md5));
+    let large = session
+        .download(&share, &listing.files[0], &listing.stoken)
+        .await
+        .unwrap();
+    let small = session
+        .download(&share, &listing.files[1], &listing.stoken)
+        .await
+        .unwrap();
+    assert_eq!(large.url, cdn);
+    assert!(small.url.ends_with("/file/crc"));
+    let calls = server.await.unwrap();
+    assert!(calls[3].body.contains("fid_list=%5B9007199254740993%5D"));
+    assert!(calls[3].body.contains("primaryid=123"));
+    assert!(calls[5].target.starts_with("/api/search?"));
+    assert!(calls[5].target.contains("key=image.ffu"));
+    assert!(calls[7].target.contains("%2Fsaved%2Fimage.ffu"));
+    assert!(calls[7].target.contains("dlink=1"));
+    assert!(calls.iter().all(|r| !r.target.contains("transfer")));
+}
+
+#[tokio::test]
+async fn baidu_share_does_not_substitute_unverified_or_refused_files() {
+    let share = parse_share("https://pan.baidu.com/s/1example", "").unwrap();
+    let identity = json!({"errno":0,"result":{"uk":42,"bdstoken":"fixture","loginstate":1}});
+    for (response, expected) in [
+        (json!({"errno":0,"list":[]}), "转存"),
+        (json!({"errno":0,"list":[{"error_code":"118"}]}), "权限"),
+        (json!({"errno":0,"list":[{"errno":9019}]}), "验证"),
+        (json!({"errno":-6}), "登录"),
+        (json!({"errno":0,"list":[{"fs_id":45}]}), "不一致"),
+    ] {
+        let mut replies = vec![
+            json!({"errno":0,"uk":41,"share_id":123,"list":[
+                {"fs_id":35,"server_filename":"image.ffu","size":24910810317_u64,"md5":"0123456789abcdef0123456789abcdef"}
+            ]}),
+            identity.clone(),
+            json!({"errno":0,"data":{"sign":"fixture","timestamp":12345}}),
+            response,
+        ];
+        if expected == "转存" {
+            replies.extend([identity.clone(),
+                json!({"errno":0,"list":[{"fs_id":36,"path":"/image.ffu","size":24910810317_u64,"md5":"different"}]})
+            ]);
+        }
+        let (session, server) = fixture(Provider::Baidu, replies).await;
+        let listing = session.list(&share, "0").await.unwrap();
+        let error = session
+            .download(&share, &listing.files[0], &listing.stoken)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.contains(expected), "{error}");
+        let calls = server.await.unwrap();
+        assert_eq!(
+            calls.iter().any(|r| r.target.starts_with("/api/search?")),
+            expected == "转存"
+        );
+    }
+}
+
+#[tokio::test]
+async fn baidu_saved_copy_stops_on_missing_checksum_or_account_switch() {
+    let share = parse_share("https://pan.baidu.com/s/1example", "").unwrap();
+    let identity = |uk| json!({"errno":0,"result":{"uk":uk,"bdstoken":"fixture","loginstate":1}});
+    for (owner, expected) in [(41, BAIDU_COPY_REQUIRED), (42, "账号已切换")] {
+        let mut replies = vec![
+            json!({"errno":0,"uk":owner,"share_id":123,"list":[
+                {"fs_id":35,"server_filename":"image.ffu","size":24910810317_u64}
+            ]}),
+            identity(42),
+            json!({"errno":0,"data":{"sign":"fixture","timestamp":12345}}),
+            json!({"errno":0,"list":[{"dlink":""}]}),
+        ];
+        if owner == 42 {
+            replies.extend([
+                identity(42),
+                json!({"errno":0,"list":[
+                    {"fs_id":35,"path":"/image.ffu","size":24910810317_u64}
+                ]}),
+                identity(43),
+            ]);
+        }
+        let (session, server) = fixture(Provider::Baidu, replies).await;
+        let listing = session.list(&share, "0").await.unwrap();
+        let error = session
+            .download(&share, &listing.files[0], &listing.stoken)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.contains(expected), "{error}");
+        let calls = server.await.unwrap();
+        assert!(!calls
+            .iter()
+            .any(|r| r.target.starts_with("/api/filemetas?")));
+        assert_eq!(
+            calls.iter().any(|r| r.target.starts_with("/api/search?")),
+            owner == 42
+        );
+    }
+}
+
+#[tokio::test]
+async fn baidu_fresh_listing_link_needs_no_copy_and_does_not_override_denials() {
+    let share = parse_share("https://pan.baidu.com/s/1sample", "").unwrap();
+    let cdn = "https://nd7.baidupcs.com/file/image?temporary=1";
+    for (response, expected) in [
+        (json!({"errno":0,"list":"opaque"}), None),
+        (json!({"errno":118}), Some("权限")),
+        (json!({"errno":0,"list":[{"errno":9019}]}), Some("验证")),
+        (json!({"errno":0,"list":[{"fs_id":77}]}), Some("不一致")),
+    ] {
+        let (session, server) = fixture(
+            Provider::Baidu,
+            vec![
+                json!({"errno":0,"uk":41,"share_id":123,"list":[
+                    {"fs_id":35,"server_filename":"image.ffu","size":24910810317_u64,"dlink":cdn}
+                ]}),
+                json!({"errno":0,"result":{"uk":42,"bdstoken":"fixture","loginstate":1}}),
+                json!({"errno":0,"data":{"sign":"fixture","timestamp":12345}}),
+                response,
+            ],
+        )
+        .await;
+        let listing = session.list(&share, "0").await.unwrap();
+        assert!(!serde_json::to_string(&listing).unwrap().contains(cdn));
+        let result = session
+            .download(&share, &listing.files[0], &listing.stoken)
+            .await;
+        if let Some(expected) = expected {
+            assert!(result.err().unwrap().contains(expected));
+        } else {
+            assert_eq!(result.unwrap().url, cdn);
+        }
+        assert_eq!(server.await.unwrap().len(), 4);
+    }
+}
+
+#[tokio::test]
+async fn confirmed_transfer_without_md5_reuses_receipt_after_download_failure() {
+    let share = parse_share("https://pan.baidu.com/s/1sample", "").unwrap();
+    let file = ShareFile {
+        id: "9007199254740993".into(),
+        name: "image.ffu".into(),
+        size: 24_910_810_317,
+        parent_id: "/folder".into(),
+        token: String::new(),
+        is_dir: false,
+    };
+    let identity = json!({"errno":0,"result":{"uk":42,"bdstoken":"private-token","loginstate":1}});
+    let listing = json!({"errno":0,"uk":41,"share_id":123,"list":[
+        {"fs_id":file.id,"server_filename":file.name,"size":file.size}
+    ]});
+    let cdn = "https://nd7.baidupcs.com/file/image?temporary=1";
+    let meta = json!({"errno":0,"info":[
+        {"fs_id":"9007199254740995","path":"/image(1).ffu","size":file.size,"dlink":cdn}
+    ]});
+    let (mut session, server) = fixture(
+        Provider::Baidu,
+        vec![
+            identity.clone(),
+            listing.clone(),
+            identity.clone(),
+            json!({"errno":0,"data":{"sign":"fixture","timestamp":12345}}),
+            json!({"errno":0,"list":"opaque-response"}),
+            json!({"errno":0,"extra":{"list":[{"from_fs_id":file.id,
+            "from":"/folder/image.ffu","to":"/image(1).ffu","to_fs_id":"9007199254740995"}]}}),
+            identity.clone(),
+            json!({"errno":31034}),
+            identity.clone(),
+            listing.clone(),
+            identity.clone(),
+            identity.clone(),
+            meta.clone(),
+            listing,
+            identity.clone(),
+            identity,
+            meta,
+        ],
+    )
+    .await;
+    let store = crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+    session.baidu_store = Some(std::sync::Arc::new(std::sync::Mutex::new(store)));
+    let error = session
+        .confirmed_baidu_link("42", &share, &file)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error.contains("已转存至") && error.contains("/image(1).ffu"),
+        "{error}"
+    );
+    let record = session
+        .baidu_store
+        .as_ref()
+        .unwrap()
+        .lock()
+        .unwrap()
+        .setting("baidu-copy:42:41:123:9007199254740993")
+        .unwrap();
+    assert!(!record.contains("private-token") && !record.contains("https://"));
+    assert!(session
+        .baidu_copy("43", "41", "123", &file)
+        .unwrap()
+        .is_none());
+    assert!(session
+        .baidu_copy("42", "41", "124", &file)
+        .unwrap()
+        .is_none());
+    let (retried, new_copy) = session
+        .confirmed_baidu_link("42", &share, &file)
+        .await
+        .unwrap();
+    assert_eq!(retried.url, cdn);
+    assert!(new_copy.is_none());
+    let (_, reopened) = crate::share_links::reload(&session, &share, &file)
+        .await
+        .unwrap();
+    assert_eq!(reopened.url, cdn);
+    let calls = server.await.unwrap();
+    let transfers: Vec<_> = calls
+        .iter()
+        .filter(|r| r.target.starts_with("/share/transfer?"))
+        .collect();
+    assert_eq!(transfers.len(), 1);
+    let transfer = transfers[0];
+    assert!(transfer.target.contains("ondup=newcopy"));
+    assert!(transfer.target.contains("shareid=123") && transfer.target.contains("from=41"));
+    assert!(transfer.body.contains("fsidlist=%5B9007199254740993%5D"));
+    assert!(transfer.body.contains("path=%2F"));
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|r| r.target.starts_with("/api/sharedownload?"))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn confirmed_transfer_does_not_write_for_changed_account_file_or_denial() {
+    let share = parse_share("https://pan.baidu.com/s/1sample", "").unwrap();
+    let file = ShareFile {
+        id: "35".into(),
+        name: "image.ffu".into(),
+        size: 24_910_810_317,
+        parent_id: "0".into(),
+        is_dir: false,
+        token: String::new(),
+    };
+    let identity = json!({"errno":0,"result":{"uk":42,"bdstoken":"fixture","loginstate":1}});
+    let listing = |size: u64| {
+        json!({"errno":0,"uk":41,"share_id":123,"list":[
+            {"fs_id":file.id,"server_filename":file.name,"size":size}
+        ]})
+    };
+    for (replies, expected) in [
+        (
+            vec![json!({"errno":0,"result":{"uk":43,"bdstoken":"fixture","loginstate":1}})],
+            "账号已切换",
+        ),
+        (vec![identity.clone(), listing(file.size - 1)], "已变化"),
+        (
+            vec![
+                identity.clone(),
+                listing(file.size),
+                identity,
+                json!({"errno":0,"data":{"sign":"fixture","timestamp":12345}}),
+                json!({"errno":118}),
+            ],
+            "权限",
+        ),
+    ] {
+        let (mut session, server) = fixture(Provider::Baidu, replies).await;
+        session.baidu_store = Some(std::sync::Arc::new(std::sync::Mutex::new(
+            crate::store::Store::open(std::path::Path::new(":memory:")).unwrap(),
+        )));
+        let error = session
+            .confirmed_baidu_link("42", &share, &file)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.contains(expected), "{error}");
+        assert!(server
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| !r.target.starts_with("/share/transfer")));
+    }
+}
+
+#[tokio::test]
+async fn baidu_link_rejects_directories_and_other_providers() {
+    use crate::baidu_links::BaiduSource;
+    let (session, server) = fixture(Provider::Baidu, vec![]).await;
+    for (provider, is_dir) in [("quark", false), ("baidu", true)] {
+        let source: BaiduSource = serde_json::from_value(json!({
+            "kind":"share","share":{"provider":provider,"id":"1example","passcode":""},
+            "file":{"id":"35","name":"example","size":100,"isDir":is_dir,"parentId":"0"}
+        }))
+        .unwrap();
+        assert!(source
+            .resolve(&session)
+            .await
+            .err()
+            .unwrap()
+            .contains("单个文件"));
+    }
+    assert!(server.await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1589,4 +2008,108 @@ async fn c139_system_folder_browsing_and_download_preserve_original_api_ids() {
         serde_json::from_str::<Value>(&requests[5].body).unwrap()["fileId"],
         "/fixture-file"
     );
+}
+
+#[tokio::test]
+async fn share_preview_streams_each_uc_file_once_and_keeps_private_headers_and_tokens_local() {
+    use crate::share_links::resolve_files;
+    let cdn = "https://cdn.uc.cn/object?signature=1%2B2";
+    let (session, server) = fixture(
+        Provider::Uc,
+        vec![
+            json!({"code":0,"data":{"stoken":"private-share"}}),
+            json!({"code":0,"data":{"list":[
+                {"fid":"a","file_name":"same.zip","share_fid_token":"private-a"},
+                {"fid":"child","file_name":"folder","dir":true},
+                {"fid":"b","file_name":"same.zip","share_fid_token":"private-b"},
+                {"fid":"c","file_name":"other.zip","share_fid_token":"private-c"}
+            ]}}),
+            json!({"code":23018}),
+            json!({"code":0,"data":[{"download_url":"https://cdn.uc.cn/file\r\nhttps://evil.test/"}]}),
+            json!({"code":0,"data":[{"download_url":cdn}]}),
+        ],
+    )
+    .await;
+    session.transport.jar.add_cookie_str(
+        "__pugs=private-cookie; Path=/",
+        &"https://pc-api.uc.cn/".parse().unwrap(),
+    );
+    let share = parse_share("https://drive.uc.cn/s/fixture?pwd=Ab12", "").unwrap();
+    let listing = session.list(&share, "subdir").await.unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let channel = tauri::ipc::Channel::new(move |body| {
+        tx.send(body.deserialize::<Value>().unwrap()).unwrap();
+        Ok(())
+    });
+    resolve_files(&session, &listing, &channel).await;
+    let updates: Vec<_> = rx.try_iter().collect();
+    assert_eq!(updates.len(), 3);
+    for id in ["a", "b", "c"] {
+        assert!(updates.iter().any(|update| update["id"] == id));
+    }
+    let wire = serde_json::to_string(&updates).unwrap();
+    assert!(!wire.contains("private-") && !wire.contains("Ab12") && !wire.contains("evil.test"));
+    let requests = server.await.unwrap();
+    assert!(requests[1].target.contains("pdir_fid=subdir"));
+    // The fixture replies in request order, but the channel may deliver results out of order.
+    for (index, request) in requests[2..].iter().enumerate() {
+        assert!(request.target.contains("/file/download?"));
+        let body: Value = serde_json::from_str(&request.body).unwrap();
+        let id = body["fids"][0].as_str().unwrap();
+        assert!(matches!(id, "a" | "b" | "c"));
+        assert_eq!(body["stoken"], "private-share");
+        assert_eq!(body["fids_token"], json!([format!("private-{id}")]));
+        let update = updates.iter().find(|item| item["id"] == id).unwrap();
+        match index {
+            0 | 1 => {
+                assert_eq!(update["kind"], "failed");
+                assert!(update.get("url").is_none());
+                let error = update["error"].as_str().unwrap();
+                assert!(!error.is_empty());
+                if index == 0 {
+                    assert!(error.contains("登录"));
+                }
+            }
+            _ => assert_eq!(update, &json!({"kind":"ready","id":id,"url":cdn})),
+        }
+    }
+}
+
+#[tokio::test]
+async fn refresh_share_link_reloads_quark_folder_and_replaces_stale_tokens() {
+    let (session, server) = fixture(
+        Provider::Quark,
+        vec![
+            json!({"code":0,"data":{"stoken":"fresh-share"}}),
+            json!({"code":0,"data":{"list":[
+                {"fid":"a","file_name":"sample.zip","size":42,"share_fid_token":"fresh-file"}
+            ]}}),
+            json!({"code":0,"data":{"token":"grant","expired_timestamp":(now()+600)*1000}}),
+            json!({"__fixture_download_by_id":true}),
+        ],
+    )
+    .await;
+    let share = parse_share("https://pan.quark.cn/s/fixture?pwd=Ab12", "").unwrap();
+    let file = ShareFile {
+        id: "a".into(),
+        name: "sample.zip".into(),
+        size: 42,
+        is_dir: false,
+        parent_id: "subdir".into(),
+        token: "stale-file".into(),
+    };
+    let (name, download) = crate::share_links::reload(&session, &share, &file)
+        .await
+        .unwrap();
+    assert_eq!(name, "sample.zip");
+    assert_eq!(download.url, "https://cdn.quark.cn/a");
+    let requests = server.await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&requests[0].body).unwrap()["passcode"],
+        "Ab12"
+    );
+    assert!(requests[1].target.contains("pdir_fid=subdir"));
+    let body: Value = serde_json::from_str(&requests[3].body).unwrap();
+    assert_eq!(body["stoken"], "fresh-share");
+    assert_eq!(body["fids_token"], json!(["fresh-file"]));
 }

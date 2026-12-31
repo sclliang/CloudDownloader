@@ -34,6 +34,69 @@ pub(super) fn check(data: Value) -> Result<Value, String> {
     }
 }
 
+// A single-file request can still return several rows. Never substitute
+// another file or an archive for the selected file.
+fn share_address(data: &Value, file: &ShareFile) -> Result<Option<String>, String> {
+    const CHANGED: &str = "百度返回的文件与所选文件不一致，请重新解析分享";
+    fn id(row: &Value) -> Option<String> {
+        row.get("fs_id").or_else(|| row.get("fsid")).map(text)
+    }
+    fn check_status(row: &Value) -> Result<(), String> {
+        for key in ["errno", "err_no", "error_code"] {
+            if let Some(value) = row.get(key) {
+                let code = value
+                    .as_i64()
+                    .or_else(|| value.as_str()?.parse().ok())
+                    .ok_or("百度文件状态无效，请重新解析分享")?;
+                if code != 0 {
+                    check(json!({"errno":code}))?;
+                }
+            }
+        }
+        Ok(())
+    }
+    check_status(data)?;
+    // Only parse plain JSON. An opaque response isn't a usable URL.
+    let decoded = data["list"]
+        .as_str()
+        .filter(|s| s.trim_start().starts_with('['))
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let list = decoded.as_ref().unwrap_or(&data["list"]);
+    let row = match list.as_array().map(Vec::as_slice) {
+        Some([only]) => only,
+        Some(rows) if !rows.is_empty() => {
+            let mut matches = rows
+                .iter()
+                .filter(|row| id(row).as_deref() == Some(&file.id));
+            let row = matches.next().ok_or(CHANGED)?;
+            if matches.next().is_some() {
+                return Err(CHANGED.into());
+            }
+            row
+        }
+        _ if list.is_object() => list,
+        _ if id(data).is_some() && data["dlink"].is_string() => data,
+        _ => return Ok(None),
+    };
+    check_status(row)?;
+    if id(row).is_some_and(|v| v != file.id)
+        || row
+            .get("size")
+            .is_some_and(|v| text(v).parse::<u64>().ok() != Some(file.size))
+        || row["server_filename"]
+            .as_str()
+            .is_some_and(|v| v != file.name)
+        || number(&row["isdir"]) == 1
+    {
+        return Err(CHANGED.into());
+    }
+    Ok(row["dlink"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from))
+}
+
 impl Session {
     pub(super) async fn baidu_download_descriptor(
         &self,
@@ -84,7 +147,7 @@ impl Session {
     pub(super) fn baidu_get(&self, path: &str) -> reqwest::RequestBuilder {
         self.transport
             .client
-            .get(format!("https://pan.baidu.com{path}"))
+            .get(self.endpoint(&format!("https://pan.baidu.com{path}")))
             .header("Referer", "https://pan.baidu.com/")
             .query(&[
                 ("channel", "chunlei"),
@@ -121,7 +184,7 @@ impl Session {
             let req = self
                 .transport
                 .client
-                .post("https://pan.baidu.com/share/verify")
+                .post(self.endpoint("https://pan.baidu.com/share/verify"))
                 .query(&[
                     ("surl", short),
                     ("web", "1"),
@@ -170,11 +233,18 @@ impl Session {
                     size: number(&item["size"]),
                     is_dir: dir,
                     parent_id: parent.into(),
-                    token: String::new(),
+                    // Keep a file-specific link from the fresh listing private.
+                    // Some responses have only one of these two fields.
+                    token: json!({"md5": text(&item["md5"]), "dlink": text(&item["dlink"])})
+                        .to_string(),
                 });
             }
             if batch.len() < 100 {
-                let metadata = json!({"uk":data["uk"],"shareid":data["share_id"].as_u64().map(|v|json!(v)).unwrap_or_else(||data["shareid"].clone())});
+                let share_id = text(&data["share_id"]);
+                let metadata = json!({
+                    "uk": data["uk"],
+                    "shareid": if share_id.is_empty() {text(&data["shareid"])} else {share_id}
+                });
                 return Ok(ShareListing {
                     share: share.clone(),
                     title: "百度网盘分享".into(),
@@ -191,18 +261,24 @@ impl Session {
         share: &ShareLink,
         file: &ShareFile,
         token: &str,
-    ) -> Result<String, String> {
+    ) -> Result<Download, String> {
         let metadata: Value = serde_json::from_str(token).map_err(|_| "百度分享信息已过期")?;
         let account = check(
             self.json(
                 self.baidu_get("/api/gettemplatevariable")
-                    .query(&[("fields", r#"["bdstoken"]"#)]),
+                    .query(&[("fields", r#"["bdstoken","uk","loginstate"]"#)]),
             )
             .await?,
         )?;
         let bdtoken = text(&account["result"]["bdstoken"]);
-        if bdtoken.is_empty() {
+        if bdtoken.is_empty() || account["result"]["loginstate"] == 0 {
             return Err("请先登录百度网盘".into());
+        }
+        let current = text(&account["result"]["uk"]);
+        let uk = text(&metadata["uk"]);
+        let share_id = text(&metadata["shareid"]);
+        if let Some(copy) = self.baidu_copy(&current, &uk, &share_id, file)? {
+            return self.download_baidu_copy(&copy).await;
         }
         let sign_data = check(
             self.json(self.baidu_get("/share/tplconfig").query(&[
@@ -214,8 +290,6 @@ impl Session {
         )?;
         let sign = text(&sign_data["data"]["sign"]);
         let timestamp = text(&sign_data["data"]["timestamp"]);
-        let uk = text(&metadata["uk"]);
-        let share_id = text(&metadata["shareid"]);
         if sign.is_empty() || timestamp.is_empty() || uk.is_empty() || share_id.is_empty() {
             return Err("百度分享签名不完整，请在官方窗口打开分享后重试".into());
         }
@@ -237,7 +311,7 @@ impl Session {
         let body = vec![
             ("encrypt", "0".to_string()),
             ("product", "share".to_string()),
-            ("uk", uk),
+            ("uk", uk.clone()),
             ("primaryid", share_id),
             (
                 "fid_list",
@@ -249,7 +323,7 @@ impl Session {
             self.json(
                 self.transport
                     .client
-                    .post("https://pan.baidu.com/api/sharedownload")
+                    .post(self.endpoint("https://pan.baidu.com/api/sharedownload"))
                     .header("Referer", format!("https://pan.baidu.com/s/{}", share.id))
                     .query(&[
                         ("channel", "chunlei"),
@@ -264,17 +338,81 @@ impl Session {
             )
             .await?,
         )?;
-        data["list"][0]["dlink"]
+        if let Some(link) = share_address(&data, file)? {
+            return self.baidu_download_descriptor(link).await;
+        }
+        // A fresh per-file URL can also be supplied by the listing. Do not
+        // consult it after a denial, challenge or mismatched download result.
+        let details: Value = serde_json::from_str(&file.token).unwrap_or_default();
+        if let Some(url) = details["dlink"]
             .as_str()
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(String::from)
-            .ok_or("百度未返回下载地址，请检查分享文件的下载权限".into())
+        {
+            return self.baidu_download_descriptor(url.to_owned()).await;
+        }
+        let file = ShareFile {
+            token: text(&details["md5"]),
+            ..file.clone()
+        };
+        self.baidu_saved_share_download(&uk, &current, &file)
+            .await?
+            .ok_or_else(|| {
+                if uk == current {
+                    "这是当前账号的分享，请从「我的网盘」选择原文件取链。".into()
+                } else {
+                    super::BAIDU_COPY_REQUIRED.into()
+                }
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn share_link_matches_the_requested_file_without_rounding_ids() {
+        let file = ShareFile {
+            id: "9007199254740993".into(),
+            name: "image.ffu".into(),
+            size: 24_910_810_317,
+            is_dir: false,
+            parent_id: "/folder".into(),
+            token: String::new(),
+        };
+        let url = "https://nd7.baidupcs.com/file/image";
+        let item = json!({"fs_id":9007199254740993_u64,"size":"24910810317","dlink":url});
+        let other =
+            json!({"fs_id":9007199254740992_u64,"dlink":"https://nd7.baidupcs.com/file/text"});
+        for response in [
+            json!({"list":[other,item]}),
+            json!({"list":json!([item]).to_string()}),
+            json!({"list":item}),
+            item.clone(),
+        ] {
+            assert_eq!(
+                share_address(&response, &file).unwrap().as_deref(),
+                Some(url)
+            );
+        }
+        for response in [
+            json!({"list":[other]}),
+            json!({"list":[item,item]}),
+            json!({"list":[{"size":298,"dlink":url}]}),
+            json!({"list":[{"server_filename":"CRC.txt","dlink":url}]}),
+        ] {
+            assert!(share_address(&response, &file).is_err());
+        }
+        for response in [
+            json!({"list":"opaque"}),
+            json!({"list":[]}),
+            json!({"list":[{"dlink":" "}]}),
+            json!({"dlink":url}),
+        ] {
+            assert!(share_address(&response, &file).unwrap().is_none());
+        }
+    }
     #[test]
     fn verification_and_password_are_actionable_errors() {
         assert!(check(json!({"errno":9019})).unwrap_err().contains("验证"));
